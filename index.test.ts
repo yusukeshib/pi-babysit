@@ -42,6 +42,7 @@ import extension, {
 	LOCAL_STARTUP_GRACE_MS,
 	normalizeSession,
 	readLocalRegistry,
+	processRuntime,
 	stripTerminalOutput,
 	parseEvents,
 	parseRpcResponseBytes,
@@ -347,6 +348,12 @@ test("pi-babysit message renderers follow the tool expansion toggle", () => {
 		"<toolOutput>process details</toolOutput>",
 	);
 	expect(render({ status: "failed" })).toContain("<error>FAILED</error>");
+	expect(renderLines({ status: "success", runtime: "42s" }, false).join("\n")).toContain("<success>SUCCESS</success><muted> · 42s</muted>");
+	const batch = buildProcessCompletionMessage([
+		completionNotice("one"),
+		{ ...completionNotice("two"), status: "failed", success: false, runtime: "9s" },
+	]);
+	expect(renderLines(batch.details, false).join("\n")).toContain("two  <error>FAILED</error><muted> · 9s</muted>");
 	expect(render({ status: "terminated" })).toContain("<error>TERMINATED</error>");
 	expect(render({ status: "success", count: 3 })).toContain(
 		"<muted>babysit_run PROCESS</muted>  <muted>×3</muted>",
@@ -1356,6 +1363,13 @@ test("remote absence is authoritative only after launch and registration settle"
 		note: null,
 	});
 	expect(persistedRemoteSession("job", "h", { remoteId: "r", remoteTerminalState: "dead" })?.note).toContain("not in h's babysit registry");
+	const timed = persistedRemoteSession("job", "h", {
+		remoteTerminalState: "exited",
+		remoteTiming: { started_at: "2026-01-01T00:00:00Z", last_change: "2026-01-01T00:01:12Z" },
+	});
+	expect(processRuntime(timed!)).toBe("1m12s");
+	expect(processRuntime({ ...timed!, last_change: "invalid" })).toBeUndefined();
+	expect(processRuntime({ ...timed!, last_change: "2025-12-31T23:59:59Z" })).toBeUndefined();
 });
 
 test("clip enforces the complete byte limit at zero, exact, and overflow boundaries", () => {
@@ -2026,7 +2040,8 @@ test("foreground process mode returns a long command result in one tool call", a
 	expect(Date.now() - started).toBeGreaterThanOrEqual(2_000);
 	expect(result.isError).not.toBe(true);
 	expect(result.details.status).toBe("success");
-	expect(text).toContain("completed successfully");
+	expect(result.details.runtime).toMatch(/^\d+s$/);
+	expect(text).toContain(`completed successfully after ${result.details.runtime}.`);
 	expect(text).toContain("foreground-done");
 	expect(text).not.toContain("[notify-on-exit]");
 });
@@ -2243,7 +2258,8 @@ test("failed commands persist their error bit through Pi's tool_result hook", as
 
 	expect(result.isError).toBe(true);
 	expect(patch).toEqual({ isError: true });
-	expect(text).toContain("exited with code 7");
+	expect(result.details.runtime).toMatch(/^\d+s$/);
+	expect(text).toContain(`exited with code 7 after ${result.details.runtime}.`);
 	expect(text).toContain("fail-detail");
 	expect(readFileSync(result.details.logPath, "utf8")).toContain("fail-detail");
 });
@@ -2411,6 +2427,9 @@ test("the local registry is read from babysit's on-disk layout like `babysit lis
 		expect(byId.live).toMatchObject({ state: "running", alive: true, note: "needs input", supervisorAlive: true });
 		expect(byId.crashed).toMatchObject({ state: "dead", alive: false, exit_code: null, supervisorAlive: false });
 		expect(byId.done).toMatchObject({ state: "exited", alive: false, exit_code: 7 });
+		expect(processRuntime(byId.done)).toBe("4s");
+		expect(processRuntime(byId.live)).toBeUndefined();
+		expect(processRuntime(byId.crashed)).toBeUndefined();
 		expect(byId.booting).toMatchObject({ state: "running", alive: true });
 		// Launched ids without a registered session stay running during the grace;
 		// registered or expired ids leave the pending set.
