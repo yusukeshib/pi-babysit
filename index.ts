@@ -212,6 +212,8 @@ interface BsSession {
 	screen_seq?: number | null;
 	host?: string;
 	transportError?: string;
+	started_at?: string;
+	last_change?: string;
 	/** Local only: whether the babysit supervisor process still exists. */
 	supervisorAlive?: boolean;
 }
@@ -419,7 +421,7 @@ type LocalSessionRecord = BsSession & { lastChange: number };
 
 /** Read one babysit session directory; null when it is not (yet) a session. */
 export function readLocalSessionDir(dir: string, id: string): LocalSessionRecord | null {
-	let meta: { babysit_pid?: unknown };
+	let meta: { babysit_pid?: unknown; started_at?: unknown };
 	try {
 		meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
 	} catch {
@@ -448,6 +450,8 @@ export function readLocalSessionDir(dir: string, id: string): LocalSessionRecord
 			alive: (state === "starting" || state === "running") && supervisorAlive,
 			exit_code: typeof status.exit_code === "number" ? status.exit_code : null,
 			note,
+			...(typeof meta.started_at === "string" ? { started_at: meta.started_at } : {}),
+			...(typeof status.last_change === "string" ? { last_change: status.last_change } : {}),
 			supervisorAlive,
 		}),
 		lastChange: Number.isFinite(lastChange) ? lastChange : Date.now(),
@@ -568,7 +572,7 @@ export function missingRemoteNote(host: string, remoteId: string | undefined): s
 export function persistedRemoteSession(
 	id: string,
 	host: string,
-	meta: Pick<Meta, "remoteId" | "remoteTerminalState" | "remoteExitCode">,
+	meta: Pick<Meta, "remoteId" | "remoteTerminalState" | "remoteExitCode" | "remoteTiming">,
 ): BsSession | null {
 	const state = meta.remoteTerminalState;
 	if (!isResolvedRemoteState(state)) return null;
@@ -578,6 +582,7 @@ export function persistedRemoteSession(
 		state,
 		alive: false,
 		exit_code: meta.remoteExitCode ?? null,
+		...meta.remoteTiming,
 		note: state === "dead" ? missingRemoteNote(host, meta.remoteId) : null,
 	};
 }
@@ -657,8 +662,10 @@ async function listSessions(
 				observed.set(id, { ...found, id, host });
 				const terminalState = isConfirmedTerminalState(found.state) ? found.state : undefined;
 				const exitCode = terminalState ? (found.exit_code ?? undefined) : undefined;
-				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode) {
-					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: terminalState, remoteExitCode: exitCode });
+				const remoteTiming = terminalState ? { started_at: found.started_at, last_change: found.last_change } : undefined;
+				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode ||
+					meta.remoteTiming?.started_at !== remoteTiming?.started_at || meta.remoteTiming?.last_change !== remoteTiming?.last_change) {
+					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: terminalState, remoteExitCode: exitCode, remoteTiming });
 				}
 			} else if (remoteAbsenceIsAuthoritative(meta.startedAt, pendingRemoteStarts.get(id))) {
 				// The host answered and the worker is not registered: an unverified
@@ -838,6 +845,7 @@ interface Meta {
 	/** Final remote state: observed `exited`/`killed`, or `dead` when the host no longer lists the worker. */
 	remoteTerminalState?: string;
 	remoteExitCode?: number;
+	remoteTiming?: Pick<BsSession, "started_at" | "last_change">;
 	kind: "process" | "subagent";
 	/** Human-facing purpose. Optional only for metadata written by older versions. */
 	description?: string;
@@ -1180,6 +1188,16 @@ function fmtDuration(ms: number): string {
 	if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
 	const h = Math.floor(m / 60);
 	return `${h}h${String(m % 60).padStart(2, "0")}m`;
+}
+
+// Both timestamps come from the same babysit host. Never use the time the
+// extension observed the exit: a busy turn or SSH outage can delay delivery.
+export function processRuntime(session: BsSession): string | undefined {
+	if (!isConfirmedTerminalState(session.state) || session.transportError) return;
+	const start = Date.parse(session.started_at ?? "");
+	const end = Date.parse(session.last_change ?? "");
+	if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return;
+	return fmtDuration(end - start);
 }
 
 // Elapsed since a session started, from its recorded startedAt (null if unknown).
@@ -1733,7 +1751,7 @@ export interface ProcessCompletionNotice {
 	exitCode: number | null | undefined;
 	success: boolean;
 	status: CompletionStatus;
-	runtime: string;
+	runtime?: string;
 	summary: string;
 	description?: string;
 	command: string | undefined;
@@ -1762,7 +1780,7 @@ interface ProcessCompletionMessage {
 			exitCode: number | null | undefined;
 			success: boolean;
 			status: CompletionStatus;
-			runtime: string;
+			runtime?: string;
 			command: string | undefined;
 			description?: string;
 			logPath: string;
@@ -3063,6 +3081,7 @@ interface WaitOutcome {
 	text: string;
 	status?: BsSession | null;
 	progress?: Progress;
+	runtime?: string;
 }
 
 export type ProcessLifecycle = "attached" | "detached";
@@ -3568,7 +3587,9 @@ async function waitForExit(
 	const ok = st.exit_code === 0;
 	await awaitLocalOutputSettled(id, signal);
 	const output = await selectedProcessOutput(id, st, outputSelection, signal);
+	const runtime = processRuntime(st);
 	return {
+		runtime,
 		id,
 		kind: "exited",
 		ok,
@@ -3577,7 +3598,7 @@ async function waitForExit(
 			(workerDead
 				? "worker-dead: the babysit supervisor disappeared without an exit status"
 				: ok ? "completed successfully" : `exited with code ${st.exit_code ?? "?"}`) +
-			`${expectPattern ? ` before /${expectPattern}/ appeared` : ""}.` +
+			`${runtime ? ` after ${runtime}` : ""}${expectPattern ? ` before /${expectPattern}/ appeared` : ""}.` +
 			(workerDead
 				? " The supervisor disappeared without recording an exit; possible causes include host process cleanup, endpoint security, or a supervisor crash. The command may have started, so retry only if it is safe and idempotent."
 				: "") +
@@ -3882,12 +3903,13 @@ export default function (pi: ExtensionAPI) {
 					: "failed";
 			await awaitLocalOutputSettled(session.id);
 			const output = await inlineOutput(session.id, session, NOTIFY_OUTPUT_MAX_BYTES);
-			const runtime = meta.startedAt ? `${Math.round((Date.now() - meta.startedAt) / 1000)}s` : "?";
+			const runtime = processRuntime(session);
+			const timing = runtime ? ` after ${runtime}` : "";
 			const summary = ok
-				? `Process "${session.id}" completed successfully after ${runtime}.`
+				? `Process "${session.id}" completed successfully${timing}.`
 				: session.state === "dead" || session.exit_code == null
-					? `Process "${session.id}" was terminated after ${runtime}${session.host && session.state === "dead" && session.note ? `: ${session.note}` : ""}.`
-					: `Process "${session.id}" exited with code ${session.exit_code} after ${runtime}.`;
+					? `Process "${session.id}" was terminated${timing}${session.host && session.state === "dead" && session.note ? `: ${session.note}` : ""}.`
+					: `Process "${session.id}" exited with code ${session.exit_code}${timing}.`;
 			prepared.push({
 				id: session.id,
 				exitCode: session.exit_code,
@@ -4053,6 +4075,8 @@ export default function (pi: ExtensionAPI) {
 		const decorated = label.icon ? `${label.icon} ${text}` : text;
 		return theme.fg(label.color, theme.bold(decorated));
 	};
+	const renderTimedStatus = (status: DisplayStatus, runtime: string | undefined, theme: Theme) =>
+		renderStatus(status, theme) + (runtime && runtime !== "?" ? theme.fg("muted", ` · ${runtime}`) : "");
 	const outcomeStatus = (outcome: WaitOutcome): DisplayStatus =>
 		outcome.ok
 			? "success"
@@ -4060,6 +4084,10 @@ export default function (pi: ExtensionAPI) {
 					(outcome.status.state === "dead" || outcome.status.exit_code == null)
 				? "terminated"
 				: "failed";
+
+	const timedWaitCompletions = (outcomes: WaitOutcome[]) => outcomes.flatMap((outcome) =>
+		outcome.runtime ? [{ id: outcome.id, status: outcomeStatus(outcome), runtime: outcome.runtime }] : [],
+	);
 
 	// Render snapshots and subagent answers INLINE in the transcript as formatted
 	// markdown, with a semantic status label that remains readable on any theme.
@@ -4091,6 +4119,8 @@ export default function (pi: ExtensionAPI) {
 				command?: string;
 				description?: string;
 				count?: number;
+				runtime?: string;
+				processes?: ProcessCompletionMessage["details"]["processes"];
 			};
 			const status =
 				d.status ??
@@ -4105,7 +4135,12 @@ export default function (pi: ExtensionAPI) {
 			const header = theme.fg("muted", theme.bold("babysit_run PROCESS")) + (payload ? `  ${payload}` : "");
 			const box = new Box(1, 1, (t) => theme.bg("toolSuccessBg", t));
 			box.addChild(new Text(header, 0, 0));
-			box.addChild(new Text(renderStatus(status, theme), 0, 0));
+			box.addChild(new Text(renderTimedStatus(status, d.runtime, theme), 0, 0));
+			if (!d.runtime && d.processes) {
+				for (const process of d.processes.filter((p) => p.runtime)) {
+					box.addChild(new Text(`${process.id}  ${renderTimedStatus(process.status, process.runtime, theme)}`, 0, 0));
+				}
+			}
 			if (expanded && content) {
 				box.addChild(new Text(content.split("\n").map((line) =>
 					theme.fg(line.startsWith("Command: ") ? "muted" : "toolOutput", line),
@@ -4629,6 +4664,7 @@ export default function (pi: ExtensionAPI) {
 							logPath: logPath(res.id),
 							description,
 							retried,
+							runtime: outcome.runtime,
 							status: outcomeStatus(outcome),
 						},
 					};
@@ -4666,6 +4702,7 @@ export default function (pi: ExtensionAPI) {
 							logPath: logPath(res.id),
 							description,
 							retried,
+							runtime: outcome.runtime,
 							status: outcomeStatus(outcome),
 						},
 					};
@@ -4831,6 +4868,7 @@ export default function (pi: ExtensionAPI) {
 			const details = (result.details ?? {}) as {
 				kind?: "process" | "subagent";
 				status?: DisplayStatus;
+				runtime?: string;
 			};
 			const content = result.content
 				.filter((item): item is { type: "text"; text: string } => item.type === "text")
@@ -4853,7 +4891,7 @@ export default function (pi: ExtensionAPI) {
 							: details.kind === "subagent" || content.includes(NOTIFY_MARKER)
 								? "started"
 								: "success");
-			const label = renderStatus(status, theme);
+			const label = renderTimedStatus(status, isPartial ? undefined : details.runtime, theme);
 			return new Text(
 				expanded && content ? `${label}\n${theme.fg("toolOutput", content)}` : label,
 				0,
@@ -5453,6 +5491,7 @@ export default function (pi: ExtensionAPI) {
 						progress: r.progress,
 						timedOut: r.kind === "timeout",
 						interrupted: r.kind === "interrupted",
+						completions: timedWaitCompletions([r]),
 					},
 				};
 			}
@@ -5479,6 +5518,7 @@ export default function (pi: ExtensionAPI) {
 					usage,
 					details: {
 						results: results.map((r) => ({ id: r.id, kind: r.kind, ok: r.ok })),
+						completions: timedWaitCompletions(results),
 					},
 				};
 			}
@@ -5509,12 +5549,25 @@ export default function (pi: ExtensionAPI) {
 					],
 					isError: !first.ok,
 					usage,
-					details: { first: { id: first.id, kind: first.kind, ok: first.ok }, remaining: others },
+					details: {
+						first: { id: first.id, kind: first.kind, ok: first.ok },
+						remaining: others,
+						completions: timedWaitCompletions([first]),
+					},
 				};
 			} finally {
 				ctrl.abort();
 				signal?.removeEventListener("abort", onOuterAbort);
 			}
+		},
+		renderResult(result, { expanded }, theme) {
+			const { completions = [] } = (result.details ?? {}) as { completions?: ReturnType<typeof timedWaitCompletions> };
+			const content = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
+			const labels = completions.map(({ id, status, runtime }) => `${id}  ${renderTimedStatus(status, runtime, theme)}`).join("\n");
+			if (!expanded && labels) return new Text(labels, 0, 0);
+			const lines = content.split("\n");
+			const preview = expanded || lines.length <= 5 ? content : `${lines.slice(0, 5).join("\n")}\n… (${lines.length - 5} more lines)`;
+			return new Text([labels, preview && theme.fg("toolOutput", preview)].filter(Boolean).join("\n"), 0, 0);
 		},
 	});
 
