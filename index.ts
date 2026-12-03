@@ -3418,6 +3418,103 @@ function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<boolean> 
 	});
 }
 
+/**
+ * Tracks whether a steering message is queued for the current Pi session.
+ *
+ * Pi delivers steering only after the running tool batch finishes, so a
+ * `babysit_wait` blocked for hours would hold back the steering for hours.
+ * Extensions can see `ctx.hasPendingMessages()`, but that also counts
+ * follow-up messages, which are intentionally delivered only once the agent
+ * stops. Interrupting a wait for a follow-up would make every later wait return
+ * immediately until the run ends. The `input` event reports the delivery mode,
+ * so count steering inputs, release one per delivered user message, and only
+ * report steering while Pi still has a pending queued message. A steering
+ * input that another extension handled, or a queue cleared by abort/RPC
+ * `clear_queue`, therefore leaves no pending message and cannot interrupt.
+ */
+export function createSteeringTracker() {
+	let queued = 0;
+	return {
+		onInput(event: { streamingBehavior?: string }): void {
+			if (event.streamingBehavior === "steer") queued++;
+		},
+		onMessageStart(event: { message?: { role?: string } }): void {
+			// Queued steering and follow-up messages enter the transcript as user
+			// messages. Follow-ups are delivered only after every steering message,
+			// so releasing the oldest count per user message stays conservative.
+			if (event.message?.role === "user" && queued > 0) queued--;
+		},
+		onSettled(): void {
+			// A settled run has drained or cleared its queues.
+			queued = 0;
+		},
+		pending(ctx?: { hasPendingMessages?: () => boolean }): boolean {
+			return queued > 0 && ctx?.hasPendingMessages?.() === true;
+		},
+	};
+}
+
+export const STEERING_POLL_MS = 200;
+
+export interface SteeringInterruption {
+	/** Aborts when the caller's signal aborts or steering becomes pending. */
+	signal: AbortSignal;
+	/** True when steering (not the caller's signal) caused the abort. */
+	steered(): boolean;
+	dispose(): void;
+}
+
+/**
+ * Derive a wait signal that also fires while a steering message is pending, so
+ * the blocked tool call returns and Pi delivers the steering before the next
+ * model call. Only the derived waiter is cancelled; the waited-on sessions keep
+ * running.
+ */
+export function interruptOnSteering(
+	signal: AbortSignal | undefined,
+	steeringPending: () => boolean,
+	pollMs = STEERING_POLL_MS,
+): SteeringInterruption {
+	const controller = new AbortController();
+	let steered = false;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	const onAbort = () => {
+		if (timer) clearInterval(timer);
+		timer = undefined;
+		controller.abort();
+	};
+	const check = () => {
+		if (controller.signal.aborted || signal?.aborted || !steeringPending()) return;
+		steered = true;
+		onAbort();
+	};
+	if (signal?.aborted) controller.abort();
+	else {
+		signal?.addEventListener("abort", onAbort, { once: true });
+		check();
+		if (!controller.signal.aborted) timer = setInterval(check, pollMs);
+	}
+	return {
+		signal: controller.signal,
+		steered: () => steered,
+		dispose() {
+			if (timer) clearInterval(timer);
+			timer = undefined;
+			signal?.removeEventListener("abort", onAbort);
+		},
+	};
+}
+
+export function steeringInterruptedWaitText(ids: string[]): string {
+	const subject = ids.length === 1 ? `${ids[0]} is` : `${ids.join(", ")} are`;
+	return (
+		"Wait interrupted: a steering message is pending and will be delivered before your next model call. " +
+		"Read and follow it before waiting again. " +
+		`${subject} still running and unaffected; ` +
+		"call babysit_wait again only if the steering still needs the result (completion is otherwise reported automatically)."
+	);
+}
+
 const LOCAL_WAIT_POLL_MS = 50;
 const SUBAGENT_WAIT_POLL_MS = 100;
 const LOCAL_OUTPUT_SETTLE_MAX_MS = 1_000;
@@ -3617,6 +3714,30 @@ const waitFor = (
 		? waitForTask(id, limitMs, signal)
 		: waitForExit(id, limitMs, signal, expectPattern);
 
+/**
+ * A wait cancelled because steering is pending may have raced a session that
+ * already finished (a process wait checks its signal before the status). Probe
+ * without blocking so a finished session is reported instead of being called
+ * "still running". Returns the original outcome when the session is still
+ * running or its state is unknown. Readiness (`expect`) waits are not probed:
+ * the next wait re-checks the pattern.
+ */
+async function probeAfterSteering(
+	outcome: WaitOutcome,
+	signal?: AbortSignal,
+	expectPattern?: string,
+): Promise<WaitOutcome> {
+	if (kindOf(outcome.id) === "subagent") {
+		const probed = await waitForTask(outcome.id, 0, signal);
+		return probed.kind === "timeout" || probed.kind === "interrupted" ? outcome : probed;
+	}
+	if (expectPattern) return outcome;
+	const status = await statusOf(outcome.id);
+	if (!status || status.state === "running") return outcome;
+	const probed = await waitForExit(outcome.id, null, signal);
+	return probed.kind === "interrupted" ? outcome : probed;
+}
+
 // ---------------------------------------------------------------------------
 // direct bash policy
 // ---------------------------------------------------------------------------
@@ -3730,6 +3851,13 @@ export default function (pi: ExtensionAPI) {
 	let rootLeasePath: string | undefined;
 	const declaredToolErrors = new Set<string>();
 	const sessionRpcTails = new Map<string, Promise<void>>();
+	const steering = createSteeringTracker();
+	pi.on("input", (event) => {
+		steering.onInput(event);
+	});
+	pi.on("message_start", (event) => {
+		steering.onMessageStart(event);
+	});
 
 	async function withSessionRpcLock<T>(id: string, operation: () => Promise<T>): Promise<T> {
 		const previous = sessionRpcTails.get(id) ?? Promise.resolve();
@@ -4233,6 +4361,7 @@ export default function (pi: ExtensionAPI) {
 	// Deliver anything that became ready while the agent was busy as soon as it
 	// goes idle, instead of waiting for the next tick.
 	pi.on("agent_settled", () => {
+		steering.onSettled();
 		runPollTick();
 	});
 
@@ -5389,7 +5518,7 @@ export default function (pi: ExtensionAPI) {
 						type: "text",
 						text:
 							mode === "steer"
-								? `Steering queued for ${params.id} (delivered between turns).`
+								? `Steering queued for ${params.id} (delivered between turns; a babysit_wait it is blocked in returns early).`
 								: `New task started on ${params.id} — wait for it with babysit_wait.`,
 					},
 				],
@@ -5411,6 +5540,8 @@ export default function (pi: ExtensionAPI) {
 			"`ids` + `mode`: 'all' (default) waits for every one, 'any' returns on the FIRST finisher. " +
 			"Multi-session results are capped at the inline-output limit (8 KB by default); use `maxBytes` " +
 			"to opt into a larger result up to 24 KB. " +
+			"If a steering message is queued for you while waiting, the wait returns early so the steering " +
+			"is delivered; the waited-on sessions keep running. " +
 			"Prefer ending your turn over babysit_wait when a process result is not needed this turn — " +
 			"the exit notification will resume you.",
 		promptSnippet: "Block until session(s) finish — process exit / output pattern / subagent task done",
@@ -5446,7 +5577,7 @@ export default function (pi: ExtensionAPI) {
 				}),
 			),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
 			await requireBabysit();
 			const ids = params.ids?.length ? params.ids : params.id ? [params.id] : [];
 			if (ids.length === 0) {
@@ -5478,86 +5609,144 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 
-			if (ids.length === 1) {
-				const r = await waitFor(ids[0], limitMs, signal, params.expect);
-				collectSubagentOutcome(r);
-				const usage = claimOutcomeUsage(r);
-				return {
-					content: [{ type: "text", text: r.text }],
-					isError: !r.ok,
-					usage,
-					details: {
-						status: r.status,
-						progress: r.progress,
-						timedOut: r.kind === "timeout",
-						interrupted: r.kind === "interrupted",
-						completions: timedWaitCompletions([r]),
-					},
-				};
-			}
-
-			if ((params.mode ?? "all") === "all") {
-				// Parallel waits; report every result in input order.
-				const results = await Promise.all(
-					ids.map((i) => waitFor(i, limitMs, signal, params.expect)),
-				);
-				const ok = results.every((r) => r.ok);
-				results.forEach(collectSubagentOutcome);
-				const usage = sumNestedUsage(results.map(claimOutcomeUsage));
-				return {
-					content: [
-						{
-							type: "text",
-							text: clipMultiWaitResult(
-								results.map((result) => `── ${result.id} [${result.kind}] ──\n${result.text}`).join("\n\n"),
-								multiResultMaxBytes,
-							),
-						},
-					],
-					isError: !ok,
-					usage,
-					details: {
-						results: results.map((r) => ({ id: r.id, kind: r.kind, ok: r.ok })),
-						completions: timedWaitCompletions(results),
-					},
-				};
-			}
-
-			// mode "any": race the waits, then cancel the losers (their sessions keep
-			// running — only OUR blocked `expect`/`wait` children are cancelled).
-			const ctrl = new AbortController();
-			const onOuterAbort = () => ctrl.abort();
-			signal?.addEventListener("abort", onOuterAbort, { once: true });
+			// Steering is delivered only after this tool call returns. Cancel only our
+			// waiters when steering is queued; the waited-on sessions keep running and
+			// process notifications are re-armed by the abandoned wait reservation.
+			const interruption = interruptOnSteering(signal, () => steering.pending(ctx));
 			try {
-				const first = await Promise.race(
-					ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect)),
-				);
-				const others = ids.filter((i) => i !== first.id);
-				collectSubagentOutcome(first);
-				const usage = claimOutcomeUsage(first);
-				return {
-					content: [
-						{
-							type: "text",
-							text: clipMultiWaitResult(
-								`First to finish: ${first.id} [${first.kind}]` +
-									(others.length ? ` — still waiting-able: ${others.join(", ")}` : "") +
-									`\n\n${first.text}`,
-								multiResultMaxBytes,
-							),
+				const waitSignal = interruption.signal;
+				const steeringInterrupted = (outcome: WaitOutcome) =>
+					outcome.kind === "interrupted" && interruption.steered() && !signal?.aborted;
+				const settleSteered = async (outcome: WaitOutcome) =>
+					steeringInterrupted(outcome) ? probeAfterSteering(outcome, signal, params.expect) : outcome;
+
+				if (ids.length === 1) {
+					const r = await settleSteered(await waitFor(ids[0], limitMs, waitSignal, params.expect));
+					if (steeringInterrupted(r)) {
+						return {
+							content: [{ type: "text" as const, text: steeringInterruptedWaitText([r.id]) }],
+							isError: false,
+							details: {
+								status: r.status,
+								progress: r.progress,
+								timedOut: false,
+								interrupted: true,
+								steeringPending: true,
+								completions: [],
+							},
+						};
+					}
+					collectSubagentOutcome(r);
+					const usage = claimOutcomeUsage(r);
+					return {
+						content: [{ type: "text", text: r.text }],
+						isError: !r.ok,
+						usage,
+						details: {
+							status: r.status,
+							progress: r.progress,
+							timedOut: r.kind === "timeout",
+							interrupted: r.kind === "interrupted",
+							completions: timedWaitCompletions([r]),
 						},
-					],
-					isError: !first.ok,
-					usage,
-					details: {
-						first: { id: first.id, kind: first.kind, ok: first.ok },
-						remaining: others,
-						completions: timedWaitCompletions([first]),
-					},
-				};
+					};
+				}
+
+				if ((params.mode ?? "all") === "all") {
+					// Parallel waits; report every result in input order.
+					const results = await Promise.all(
+						ids.map(async (i) => settleSteered(await waitFor(i, limitMs, waitSignal, params.expect))),
+					);
+					// Sessions that finished before the steering arrived are still reported
+					// and collected; only the unfinished ones are left to keep running.
+					const stillRunning = results.filter(steeringInterrupted).map((r) => r.id);
+					const ok = results.every((r) => r.ok || steeringInterrupted(r));
+					results.forEach(collectSubagentOutcome);
+					const usage = sumNestedUsage(results.map(claimOutcomeUsage));
+					const body = results
+						.map((result) =>
+							steeringInterrupted(result)
+								? `── ${result.id} [still running] ──\nNot waited further: a steering message is pending.`
+								: `── ${result.id} [${result.kind}] ──\n${result.text}`,
+						)
+						.join("\n\n");
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: clipMultiWaitResult(
+									(stillRunning.length ? `${steeringInterruptedWaitText(stillRunning)}\n\n` : "") + body,
+									multiResultMaxBytes,
+								),
+							},
+						],
+						isError: !ok,
+						usage,
+						details: {
+							results: results.map((r) => ({ id: r.id, kind: r.kind, ok: r.ok })),
+							...(stillRunning.length ? { steeringPending: true } : {}),
+							completions: timedWaitCompletions(results),
+						},
+					};
+				}
+
+				// mode "any": race the waits, then cancel the losers (their sessions keep
+				// running — only OUR blocked `expect`/`wait` children are cancelled).
+				const ctrl = new AbortController();
+				const onOuterAbort = () => ctrl.abort();
+				if (waitSignal.aborted) ctrl.abort();
+				else waitSignal.addEventListener("abort", onOuterAbort, { once: true });
+				try {
+					const waits = ids.map((i) => waitFor(i, limitMs, ctrl.signal, params.expect));
+					let first = await Promise.race(waits);
+					if (steeringInterrupted(first)) {
+						// Every waiter was cancelled together. Report the first session that
+						// had already finished; probe sequentially so no other completion
+						// is claimed without being reported.
+						for (const wait of waits) {
+							const settled = await settleSteered(await wait);
+							if (!steeringInterrupted(settled)) {
+								first = settled;
+								break;
+							}
+						}
+					}
+					if (steeringInterrupted(first)) {
+						return {
+							content: [{ type: "text" as const, text: steeringInterruptedWaitText(ids) }],
+							isError: false,
+							details: { remaining: ids, steeringPending: true, completions: [] },
+						};
+					}
+					const others = ids.filter((i) => i !== first.id);
+					collectSubagentOutcome(first);
+					const usage = claimOutcomeUsage(first);
+					return {
+						content: [
+							{
+								type: "text",
+								text: clipMultiWaitResult(
+									`First to finish: ${first.id} [${first.kind}]` +
+										(others.length ? ` — still waiting-able: ${others.join(", ")}` : "") +
+										`\n\n${first.text}`,
+									multiResultMaxBytes,
+								),
+							},
+						],
+						isError: !first.ok,
+						usage,
+						details: {
+							first: { id: first.id, kind: first.kind, ok: first.ok },
+							remaining: others,
+							completions: timedWaitCompletions([first]),
+						},
+					};
+				} finally {
+					ctrl.abort();
+					waitSignal.removeEventListener("abort", onOuterAbort);
+				}
 			} finally {
-				ctrl.abort();
-				signal?.removeEventListener("abort", onOuterAbort);
+				interruption.dispose();
 			}
 		},
 		renderResult(result, { expanded }, theme) {

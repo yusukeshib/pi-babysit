@@ -62,7 +62,7 @@ of that call.
 | `babysit_run` | Run any command (`description` + `command`, optional `name`/`pty`/`timeout`/`idleTimeout`/`retryOnWorkerDeath`/`notificationGroup`/`lifecycle`). Set `foreground: true` for one process or subagent whose result is needed in the same tool call; use `returnPattern`/`returnLines`/`maxBytes` to keep noisy process output bounded. Foreground and non-interactive process waits default to lifecycle `attached`, which terminates the process tree if that owning tool call is interrupted; background starts default to `detached`. Or start a named background subagent (`description`, `profile: "subagent"`, `task`, optional `name`/`agent`/`model`/`tools`/`maxDepth` and budget fields), then always collect it with `babysit_wait`. `maxDepth` defaults to 1. Subagent `continueAfterStart: true` is accepted as a compatibility alias for this default background behavior. Quick commands return inline; longer process runs notify in the background |
 | `babysit_check` | Without an id, list sessions with state/kind filters. With an id, inspect bounded output, search with `pattern`, or capture a TUI with `screen: true`; `maxBytes` overrides the 4 KB default up to 24 KB |
 | `babysit_send` | Process: type `text` / press `keys` into the PTY. Subagent: steer mid-run, or send a follow-up task when confirmed settled (`mode: auto/steer/task`); explicit task mode rejects busy, parked, or unknown state |
-| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), subagent task completion. Multi-wait: up to 32 unique `ids` + `mode: "any"\|"all"` |
+| `babysit_wait` | Block until done: process exit (or `expect: "regex"` readiness marker), subagent task completion. Multi-wait: up to 32 unique `ids` + `mode: "any"\|"all"`. Returns early, leaving the sessions running, when a steering message is queued for the waiting agent |
 | `babysit_kill` | Terminate a session, verify terminal state, then suppress the exit notification |
 
 The built-in `bash` tool is removed from the active tool set so the model does
@@ -302,6 +302,20 @@ background starts are detached; `lifecycle: "attached"` therefore requires
 An explicit `babysit_wait` is only a waiter, not the process owner. Interrupting
 it never terminates the process; call `babysit_kill` when termination is wanted.
 This cooperative policy does not claim to detect an abrupt host `SIGKILL`.
+
+Pi delivers steering only after the running tool calls finish, so a long
+`babysit_wait` would otherwise hold back steering until it ends. When a
+steering message is queued for the agent that is waiting—`babysit_send` with
+mode `steer` to a subagent, budget wrap-up steering, or a user typing while the
+agent works—`babysit_wait` returns early with "Wait interrupted: a steering
+message is pending" and `details.steeringPending: true`. The waited-on sessions
+keep running and their completion is still reported automatically; multi-waits
+still report sessions that finished before the steering arrived. Queued
+follow-up messages do not interrupt a wait because Pi delivers them only after
+the agent stops. A parent waiting on a subagent is not interrupted by steering
+sent to that subagent; only the steered agent's own waits return. Other
+long-running tool calls, including `babysit_run { foreground: true }`, are not
+interrupted and still deliver steering when they finish.
 
 A real Pi quit terminates every running process and subagent in the current Pi
 session namespace. The workers are killed concurrently, so shutdown time does
