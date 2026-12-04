@@ -26,6 +26,8 @@ import extension, {
 	canRestoreNotificationAfterWait,
 	claimFileOnce,
 	clip,
+	createSteeringTracker,
+	interruptOnSteering,
 	createWidgetComponent,
 	clipMultiWaitResult,
 	deliverProcessCompletionMessage,
@@ -2499,4 +2501,194 @@ test("local log text matches `babysit log` stripping and tail semantics", () => 
 	expect(lastLines("a\nb", 5)).toBe("a\nb");
 	expect(lastLines("a\nb\n", 0)).toBe("");
 	expect(lastLines("", 3)).toBe("");
+}, 60_000);
+
+test("steering tracker reports only queued steering, never follow-ups or cleared input", () => {
+	const tracker = createSteeringTracker();
+	let queued = true;
+	const session = { hasPendingMessages: () => queued };
+	expect(tracker.pending(session)).toBe(false);
+	tracker.onInput({ streamingBehavior: "followUp" });
+	tracker.onInput({ streamingBehavior: undefined });
+	expect(tracker.pending(session)).toBe(false);
+
+	tracker.onInput({ streamingBehavior: "steer" });
+	expect(tracker.pending(session)).toBe(true);
+	expect(tracker.pending(undefined)).toBe(false);
+	// Handled by another input hook, or cleared by abort/clear_queue.
+	queued = false;
+	expect(tracker.pending(session)).toBe(false);
+	queued = true;
+	tracker.onMessageStart({ message: { role: "assistant" } });
+	expect(tracker.pending(session)).toBe(true);
+	tracker.onMessageStart({ message: { role: "user" } });
+	expect(tracker.pending(session)).toBe(false);
+
+	// One-at-a-time steering keeps reporting until every message is delivered.
+	tracker.onInput({ streamingBehavior: "steer" });
+	tracker.onInput({ streamingBehavior: "steer" });
+	tracker.onMessageStart({ message: { role: "user" } });
+	expect(tracker.pending(session)).toBe(true);
+	tracker.onSettled();
+	expect(tracker.pending(session)).toBe(false);
+	tracker.onMessageStart({ message: { role: "user" } });
+	tracker.onInput({ streamingBehavior: "steer" });
+	expect(tracker.pending(session)).toBe(true);
+});
+
+test("steering interruption derives a wait signal without masking caller aborts", async () => {
+	let pending = false;
+	const outer = new AbortController();
+	const watched = interruptOnSteering(outer.signal, () => pending, 10);
+	await Bun.sleep(40);
+	expect(watched.signal.aborted).toBe(false);
+	pending = true;
+	await Bun.sleep(40);
+	expect(watched.signal.aborted).toBe(true);
+	expect(watched.steered()).toBe(true);
+	expect(outer.signal.aborted).toBe(false);
+	watched.dispose();
+
+	const immediate = interruptOnSteering(undefined, () => true, 10_000);
+	expect([immediate.signal.aborted, immediate.steered()]).toEqual([true, true]);
+	immediate.dispose();
+
+	const caller = new AbortController();
+	const aborted = interruptOnSteering(caller.signal, () => false, 10);
+	caller.abort();
+	expect([aborted.signal.aborted, aborted.steered()]).toEqual([true, false]);
+	aborted.dispose();
+
+	const preAborted = new AbortController();
+	preAborted.abort();
+	const both = interruptOnSteering(preAborted.signal, () => true, 10);
+	expect([both.signal.aborted, both.steered()]).toEqual([true, false]);
+	both.dispose();
+
+	let checks = 0;
+	const disposed = interruptOnSteering(undefined, () => (checks++, false), 5);
+	disposed.dispose();
+	const before = checks;
+	await Bun.sleep(30);
+	expect(checks).toBe(before);
+});
+
+test("babysit_wait returns early for queued steering, not follow-ups, and leaves sessions running", async () => {
+	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
+	const start = async (label: string, command: string) => {
+		const started = await tools.get("babysit_run").execute(
+			`start-steer-${label}`,
+			{
+				description: "Start steering wait target",
+				name: `steer-${label}-${Date.now()}-${sequence++}`,
+				command,
+				pty: false,
+				continueAfterStart: true,
+			},
+			undefined,
+			undefined,
+			interactiveCtx,
+		);
+		expect(started.isError).not.toBe(true);
+		return started.details as { id: string; logPath: string };
+	};
+	const target = await start("process", "sleep 60");
+	const subagent = await start("subagent", "sleep 60");
+	const quick = await start("quick", "printf steering-quick-done");
+	const root = path.dirname(path.dirname(path.dirname(target.logPath)));
+	// A worker whose RPC stream never settles exercises the subagent wait path.
+	writeFileSync(
+		path.join(root, "meta", `${subagent.id}.json`),
+		JSON.stringify({ kind: "subagent", task: "steering test", promptOffset: 0 }),
+	);
+
+	let pending = false;
+	const waitCtx = { ...ctx, hasPendingMessages: () => pending };
+	const wait = (params: Record<string, unknown>) =>
+		tools.get("babysit_wait").execute(
+			`steer-wait-${sequence++}`,
+			{ description: "Verify steering interrupts waits", ...params },
+			undefined,
+			undefined,
+			waitCtx,
+		);
+	const queue = (streamingBehavior: "steer" | "followUp") => {
+		hooks.get("input")({ type: "input", text: "change of plan", source: "rpc", streamingBehavior });
+		pending = true;
+	};
+	const steerSoon = () => setTimeout(() => queue("steer"), 300);
+	const deliver = () => {
+		hooks.get("message_start")({ type: "message_start", message: { role: "user", content: [] } });
+		pending = false;
+	};
+	const state = (id: string) =>
+		JSON.parse(
+			spawnSync(binary, ["status", "-s", id, "--json"], {
+				encoding: "utf8",
+				env: { ...process.env, BABYSIT_DIR: root },
+			}).stdout,
+		).status.state;
+
+	try {
+		// Pi delivers a follow-up only after the agent stops: it must not interrupt.
+		queue("followUp");
+		const followUp = await wait({ id: target.id, timeout: "1s" });
+		expect(followUp.details).toMatchObject({ timedOut: true, interrupted: false });
+		pending = false;
+
+		for (const id of [target.id, subagent.id]) {
+			const started = Date.now();
+			steerSoon();
+			const result = await wait({ id });
+			expect(Date.now() - started).toBeLessThan(10_000);
+			expect(result.isError).toBe(false);
+			expect(result.details).toMatchObject({ interrupted: true, steeringPending: true, completions: [] });
+			expect(result.content[0].text).toContain("a steering message is pending");
+			expect(result.content[0].text).toContain(`${id} is still running`);
+			deliver();
+		}
+
+		// A multi-wait still reports sessions that finished before the steering.
+		steerSoon();
+		const all = await wait({ ids: [quick.id, target.id], mode: "all" });
+		expect(all.isError).toBe(false);
+		expect(all.details.steeringPending).toBe(true);
+		expect(all.details.results).toEqual([
+			{ id: quick.id, kind: "exited", ok: true },
+			{ id: target.id, kind: "interrupted", ok: false },
+		]);
+		expect(all.content[0].text).toContain("steering-quick-done");
+		expect(all.content[0].text).toContain(`${target.id} is still running`);
+		deliver();
+
+		steerSoon();
+		const any = await wait({ ids: [target.id, subagent.id], mode: "any" });
+		expect(any.isError).toBe(false);
+		expect(any.details).toMatchObject({ steeringPending: true, remaining: [target.id, subagent.id] });
+		deliver();
+
+		// Steering queued before the wait starts returns at once, but a session
+		// that already finished is reported rather than called "still running".
+		queue("steer");
+		const immediate = await wait({ id: target.id, timeout: "30s" });
+		expect(immediate.details.steeringPending).toBe(true);
+		const finished = await wait({ id: quick.id });
+		expect(finished.details.steeringPending).toBeUndefined();
+		expect(finished.content[0].text).toContain("completed successfully");
+		deliver();
+
+		// Once the steering is delivered, a remaining follow-up does not interrupt.
+		queue("followUp");
+		const afterDelivery = await wait({ id: target.id, timeout: "500ms" });
+		expect(afterDelivery.details.timedOut).toBe(true);
+		pending = false;
+
+		expect([state(target.id), state(subagent.id)]).toEqual(["running", "running"]);
+	} finally {
+		pending = false;
+		hooks.get("message_start")({ type: "message_start", message: { role: "user", content: [] } });
+		for (const id of [target.id, subagent.id]) {
+			spawnSync(binary, ["kill", "-s", id, "--json"], { env: { ...process.env, BABYSIT_DIR: root } });
+		}
+	}
 }, 60_000);
