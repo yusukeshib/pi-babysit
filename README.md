@@ -125,6 +125,17 @@ the local checkout. Remote commands use POSIX `sh`, with quoted cwd and Pi
 metadata environment values; the local `PI_SESSION_FILE` and shell path are
 not forwarded. Remote subagents and `retryOnWorkerDeath` are explicitly unsupported.
 
+A `host` that is this machine runs locally instead of SSHing to itself (which
+may not even authenticate). pi-babysit resolves the destination with `ssh -G`
+(honoring `BABYSIT_SSH`, no network) and treats it as local only when it names
+this machine's hostname, short hostname, `localhost`, or a local interface
+address, as the current user, on port 22, without `ProxyJump`/`ProxyCommand`.
+Such a launch keeps the remote cwd contract (default: login home), the result
+says it ran locally, and the `host` parameter description tells the model this
+machine's short hostname. Sessions tracked against this machine by older
+versions are queried through the local CLI (babysit's default registry, as a
+self-SSH would have used), so a launch that never started resolves as `dead`.
+
 The returned Pi id persists a host and unique, Pi-namespaced remote worker id.
 Check/send/wait/kill, PTY screens/keys, completion notifications, and mixed-host
 waits use this mapping; manual remote sessions are never adopted or killed.
@@ -136,7 +147,10 @@ description; it never fetches or mirrors remote output.
 
 An SSH failure is **unknown status**, not process exit. Remote workers may
 survive disconnects. An uncertain launch keeps its identity and reports the
-tracked id: reconcile it with check/kill rather than blindly retrying. Attached
+tracked id: reconcile it with check/kill rather than blindly retrying. A launch
+that OpenSSH rejected before a session existed (unresolvable host, refused or
+timed-out connection, host key verification, or `Permission denied`) never sent
+the command, so it is reported as not started and is not tracked. Attached
 foreground interruption stops the local SSH transport immediately (the CLI runs
 in its own process group), then explicitly kills the remote worker and claims cleanup
 only after terminal-state confirmation; unreachable cleanup is reported as
@@ -155,6 +169,14 @@ terminal state (`exited`/`killed`, with its exit code, or `dead`) is final, so a
 finished session never reappears as running/unknown while its host is
 unreachable. `babysit_kill` on a `dead` session (local or remote) succeeds
 without a live worker to signal and suppresses its notification.
+
+Remote launches record their absolute `timeout`, which babysit enforces on the
+remote worker itself. When the host cannot be reached and that timeout plus a
+60s grace has elapsed, the worker has necessarily stopped: the session resolves
+as `dead` with a note that exit status and output are unavailable, notifies
+once, and stops being polled. A later successful observation supersedes it.
+Sessions started with `timeout: "none"` (or by older versions) have no such
+bound and stay unknown while the host is unreachable.
 
 If a host can no longer be reached at all (renamed alias, retired machine),
 kill cannot verify anything. A human can run `/babysit forget <id>` to drop the
