@@ -572,7 +572,7 @@ export function missingRemoteNote(host: string, remoteId: string | undefined): s
 export function persistedRemoteSession(
 	id: string,
 	host: string,
-	meta: Pick<Meta, "remoteId" | "remoteTerminalState" | "remoteExitCode" | "remoteTiming">,
+	meta: Pick<Meta, "remoteId" | "remoteTerminalState" | "remoteExitCode" | "remoteTiming" | "remoteTerminalNote">,
 ): BsSession | null {
 	const state = meta.remoteTerminalState;
 	if (!isResolvedRemoteState(state)) return null;
@@ -583,8 +583,38 @@ export function persistedRemoteSession(
 		alive: false,
 		exit_code: meta.remoteExitCode ?? null,
 		...meta.remoteTiming,
-		note: state === "dead" ? missingRemoteNote(host, meta.remoteId) : null,
+		note: meta.remoteTerminalNote ?? (state === "dead" ? missingRemoteNote(host, meta.remoteId) : null),
 	};
+}
+
+/**
+ * babysit enforces a process's absolute `--timeout` on the remote worker
+ * itself, so once it (plus a grace period) has elapsed the worker has stopped
+ * whether or not its host can still be reached.
+ */
+export const REMOTE_TIMEOUT_GRACE_MS = 60_000;
+export function remoteTimeoutElapsed(meta: Pick<Meta, "startedAt" | "timeoutMs">, now = Date.now()): boolean {
+	return meta.startedAt !== undefined && meta.timeoutMs !== undefined && now > meta.startedAt + meta.timeoutMs + REMOTE_TIMEOUT_GRACE_MS;
+}
+
+export function unreachableTimeoutNote(host: string, timeoutMs: number, error: string): string {
+	const reason = error.trim().split("\n").find((line) => line.trim()) ?? "SSH failed";
+	return `${host} is unreachable (${reason.trim().slice(0, 200)}), but the worker's ${fmtDuration(timeoutMs)} timeout has elapsed, so it has stopped; exit status and output are unavailable`;
+}
+
+/**
+ * A tracked remote session whose host cannot be queried resolves as `dead`
+ * once its timeout guarantees the worker stopped; otherwise it would stay
+ * "running · status unknown" (and be polled) forever.
+ */
+function unreachableTimedOutSession(id: string, host: string, meta: Meta, error: string): BsSession | null {
+	if (meta.remoteTerminalState !== undefined || !remoteTimeoutElapsed(meta)) return null;
+	const note = unreachableTimeoutNote(host, meta.timeoutMs!, error);
+	const current = readMeta(id);
+	if (current) writeMeta(id, { ...current, remoteTerminalState: "dead", remoteExitCode: undefined, remoteTerminalNote: note });
+	meta.remoteTerminalState = "dead";
+	meta.remoteTerminalNote = note;
+	return { id, host, state: "dead", alive: false, exit_code: null, note };
 }
 
 /**
@@ -636,6 +666,7 @@ async function listSessions(
 			for (const { id, meta } of tracked) {
 				local.sessions.push(
 					persistedRemoteSession(id, host, meta) ??
+						unreachableTimedOutSession(id, host, meta, backoff.error) ??
 						unknownRemoteSession(id, host, `${backoff.error} (retrying in ${retry}s)`),
 				);
 			}
@@ -653,7 +684,12 @@ async function listSessions(
 			if (remote.error) {
 				// Transport failure: status is unknown, never a fabricated exit. A
 				// terminal state persisted earlier stays final, though.
-				observed.set(id, persistedRemoteSession(id, host, meta) ?? unknownRemoteSession(id, host, remote.error));
+				observed.set(
+					id,
+					persistedRemoteSession(id, host, meta) ??
+						unreachableTimedOutSession(id, host, meta, remote.error) ??
+						unknownRemoteSession(id, host, remote.error),
+				);
 				continue;
 			}
 			const found = remote.sessions.find((session) => session.id === meta.remoteId);
@@ -663,9 +699,10 @@ async function listSessions(
 				const terminalState = isConfirmedTerminalState(found.state) ? found.state : undefined;
 				const exitCode = terminalState ? (found.exit_code ?? undefined) : undefined;
 				const remoteTiming = terminalState ? { started_at: found.started_at, last_change: found.last_change } : undefined;
-				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode ||
+				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode || meta.remoteTerminalNote !== undefined ||
 					meta.remoteTiming?.started_at !== remoteTiming?.started_at || meta.remoteTiming?.last_change !== remoteTiming?.last_change) {
-					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: terminalState, remoteExitCode: exitCode, remoteTiming });
+					// An observed state supersedes one inferred while the host was unreachable.
+					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: terminalState, remoteExitCode: exitCode, remoteTiming, remoteTerminalNote: undefined });
 				}
 			} else if (remoteAbsenceIsAuthoritative(meta.startedAt, pendingRemoteStarts.get(id))) {
 				// The host answered and the worker is not registered: an unverified
@@ -673,9 +710,10 @@ async function listSessions(
 				// it as dead so it can be notified, killed, and collected instead of
 				// staying "running · status unknown" forever.
 				pendingRemoteStarts.delete(id);
-				if (meta.remoteTerminalState === undefined) {
-					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: "dead", remoteExitCode: undefined });
-					meta.remoteTerminalState = "dead";
+				if (meta.remoteTerminalState === undefined || meta.remoteTerminalNote !== undefined) {
+					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: meta.remoteTerminalState ?? "dead", remoteExitCode: meta.remoteTerminalState ? meta.remoteExitCode : undefined, remoteTerminalNote: undefined });
+					meta.remoteTerminalState ??= "dead";
+					meta.remoteTerminalNote = undefined;
 				}
 				observed.set(id, {
 					...persistedRemoteSession(id, host, meta)!,
@@ -846,6 +884,10 @@ interface Meta {
 	remoteTerminalState?: string;
 	remoteExitCode?: number;
 	remoteTiming?: Pick<BsSession, "started_at" | "last_change">;
+	/** Why a remote session was resolved without an observed exit (shown as its note). */
+	remoteTerminalNote?: string;
+	/** Remote process absolute timeout; absent when unbounded or written by older versions. */
+	timeoutMs?: number;
 	kind: "process" | "subagent";
 	/** Human-facing purpose. Optional only for metadata written by older versions. */
 	description?: string;
@@ -2551,28 +2593,42 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 	const reservedId = remote ? await reserveUniqueSessionId(opts.name ?? "remote-proc") : opts.name ? await reserveUniqueSessionId(opts.name) : undefined;
 	const remoteId = remote ? remoteProcessId(ROOT) : undefined;
 	if (reservedId) bsArgs.push("--id", remoteId ?? reservedId);
-	if (remote && !writeMeta(reservedId!, { kind: "process", host: opts.host, remoteId, name: opts.name ?? reservedId, description: opts.description, command: opts.command, notificationGroup: opts.notificationGroup, notified: false, startedAt: Date.now() })) {
-		reservedSessionIds.delete(reservedId!);
-		return { error: "Cannot persist remote identity; process was not started." };
-	}
 	bsArgs.push("--", remote ? "sh" : SHELL, "-c", remote ? remoteProcessCommand(opts.command, opts.cwd, opts.env) : opts.command);
 
 	let r: Awaited<ReturnType<typeof bs>>;
-	// Until the launch returns (plus the registration grace), a worker missing
-	// from the host's registry is not evidence that it never started.
-	if (remote) pendingRemoteStarts.set(reservedId!, Number.POSITIVE_INFINITY);
 	try {
 		r = await bs(bsArgs, { cwd: remote ? undefined : opts.cwd, env: remote ? undefined : opts.env, host: opts.host });
 	} finally {
-		if (reservedId) reservedSessionIds.delete(reservedId);
-		if (remote) pendingRemoteStarts.set(reservedId!, Date.now());
+		if (reservedId && !remote) reservedSessionIds.delete(reservedId);
 	}
 	if (remote) {
-		if (r.code !== 0) return { error: `Remote launch on ${opts.host} is unverified: ${r.stderr || r.stdout}. Tracked id: ${reservedId}; use check/kill to reconcile. Do not blindly retry.` };
+		// Track a remote worker only once its launch is confirmed. A failed or
+		// unconfirmed launch is reported, never persisted: tracking it would leave a
+		// session that no later query can resolve.
 		try {
-			if (JSON.parse(r.stdout).id !== remoteId) throw new Error("unexpected remote id");
-		} catch { return { error: `Remote launch response is unverified on ${opts.host}; tracked id: ${reservedId}. Use check/kill to reconcile; do not retry.` }; }
-		return { id: reservedId! };
+			const launchError =
+				r.code !== 0
+					? (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output)`
+					: (() => {
+							try {
+								return JSON.parse(r.stdout).id === remoteId ? undefined : `unexpected launch response: ${r.stdout.trim()}`;
+							} catch {
+								return `unexpected launch response: ${r.stdout.trim() || "(empty)"}`;
+							}
+						})();
+			if (launchError) {
+				return { error: `Remote launch on ${opts.host} failed and is not tracked: ${launchError}\nIf the host may still have started it, inspect it there: ${shq(BABYSIT_BIN)} --host ${shq(opts.host!)} status -s ${shq(remoteId!)}` };
+			}
+			const meta: Meta = { kind: "process", host: opts.host, remoteId, name: opts.name ?? reservedId, description: opts.description, command: opts.command, notificationGroup: opts.notificationGroup, notified: false, startedAt: Date.now(), timeoutMs: parseDurMs(opts.timeout) ?? undefined };
+			if (!writeMeta(reservedId!, meta)) {
+				const killed = await bs(["kill", "-s", remoteId!, "--json"], { host: opts.host });
+				return { error: `Cannot persist remote identity for the worker started on ${opts.host}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
+			}
+			pendingRemoteStarts.set(reservedId!, Date.now());
+			return { id: reservedId! };
+		} finally {
+			reservedSessionIds.delete(reservedId!);
+		}
 	}
 	if (r.code !== 0) {
 		return {
@@ -4637,8 +4693,9 @@ export default function (pi: ExtensionAPI) {
 			const timeout = resolveRunTimeout(params.timeout, isSubagent, waitsInline);
 			await requireBabysit();
 			validateProcessHost(params.host);
-			if (isSubagent && (params.cwd !== undefined || (params.host && params.host !== "local"))) throw new Error("host/cwd are process-only options; remote subagents are not supported.");
-			if (params.host && params.host !== "local" && params.retryOnWorkerDeath) throw new Error("Remote automatic launch retries are unsupported; reconcile the tracked session explicitly.");
+			const host = params.host && params.host !== "local" ? params.host : undefined;
+			if (isSubagent && (params.cwd !== undefined || host)) throw new Error("host/cwd are process-only options; remote subagents are not supported.");
+			if (host && params.retryOnWorkerDeath) throw new Error("Remote automatic launch retries are unsupported; reconcile the tracked session explicitly.");
 			if (isSubagent && !params.task) {
 				return {
 					content: [{ type: "text", text: "profile 'subagent' requires `task`." }],
@@ -4743,8 +4800,8 @@ export default function (pi: ExtensionAPI) {
 					description,
 					name: params.name,
 					command: params.command as string,
-					host: params.host,
-					cwd: params.cwd ?? (params.host && params.host !== "local" ? undefined : ctx.cwd),
+					host,
+					cwd: params.cwd ?? (host ? undefined : ctx.cwd),
 					timeout,
 					idleTimeout: params.idleTimeout,
 					pty: params.pty ?? true,
@@ -5846,55 +5903,13 @@ export default function (pi: ExtensionAPI) {
 		return sessions[labels.indexOf(choice)];
 	};
 
-	// Human escape hatch for a tracked remote session whose host can no longer
-	// answer (renamed alias, decommissioned machine). kill cannot verify such a
-	// session, so it would otherwise stay "running · status unknown" forever.
-	// Only local tracking is dropped; the remote worker, if any, is untouched.
-	const forgetRemoteSession = async (id: string, ctx: ExtensionContext): Promise<void> => {
-		if (!id || /[\\/]/.test(id) || id === "." || id === "..") {
-			ctx.ui.notify("Usage: /babysit forget <id>", "error");
-			return;
-		}
-		const meta = readMeta(id);
-		if (!meta?.host || !meta.remoteId) {
-			ctx.ui.notify(
-				`${id} is not a tracked remote session. Use babysit_kill for local sessions.`,
-				"error",
-			);
-			return;
-		}
-		const lookup = await lookupStatus(id);
-		if (!lookup.error && lookup.session?.state === "running") {
-			ctx.ui.notify(`${id} is running on ${meta.host}; kill it with babysit_kill instead.`, "error");
-			return;
-		}
-		const status = lookup.error ? `unknown (${lookup.error})` : (lookup.session?.state ?? "not found");
-		const remoteKill = `${shq(BABYSIT_BIN)} --host ${shq(meta.host)} kill -s ${shq(meta.remoteId)}`;
-		const confirmed = await ctx.ui.confirm(
-			"Forget remote babysit session?",
-			`${id} on ${meta.host} (remote worker ${meta.remoteId})\nStatus: ${status}\n` +
-				"Only local tracking is removed; a remote worker that still exists is NOT killed.",
-		);
-		if (!confirmed) return;
-		try {
-			fs.rmSync(path.join(metaDir(), `${id}.json`), { force: true });
-		} catch (error) {
-			ctx.ui.notify(`Could not forget ${id}: ${error instanceof Error ? error.message : String(error)}`, "error");
-			return;
-		}
-		settledSessionIds.delete(id);
-		pendingRemoteStarts.delete(id);
-		await refreshWidget(ctx);
-		ctx.ui.notify(`Forgot ${id}. If the remote worker may still exist, run: ${remoteKill}`, "info");
-	};
-
 	// ----- /babysit -----------------------------------------------------------
 	// Arrow up/down picker over all sessions (like /stash). Renders an INLINE
 	// snapshot (no tmux): running process → current rendered screen + recent
 	// output + a copy-paste `babysit attach` take-over hint; running subagent →
 	// read-only progress; finished → summary. Re-run to refresh.
 	pi.registerCommand("babysit", {
-		description: "Pick a session to inspect; /babysit gc [days] removes old terminal roots; /babysit forget <id> drops an unreachable remote session",
+		description: "Pick a session to inspect; /babysit gc [days] removes old terminal roots",
 		handler: async (args, ctx) => {
 			const command = args.trim();
 			if (command === "gc" || command.startsWith("gc ")) {
@@ -5930,12 +5945,8 @@ export default function (pi: ExtensionAPI) {
 				);
 				return;
 			}
-			if (command === "forget" || command.startsWith("forget ")) {
-				await forgetRemoteSession(command.slice("forget".length).trim(), ctx);
-				return;
-			}
 			if (command) {
-				ctx.ui.notify("Usage: /babysit, /babysit gc [days], or /babysit forget <id>", "error");
+				ctx.ui.notify("Usage: /babysit or /babysit gc [days]", "error");
 				return;
 			}
 			const picked = await pickSession(ctx);

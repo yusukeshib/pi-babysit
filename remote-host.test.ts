@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 // Isolate the extension's module-level CLI/root state from the real local tests.
-test("remote processes route by persisted identity and preserve uncertain work", () => {
+test("remote processes route by persisted identity and never track unconfirmed launches", () => {
  const dir = mkdtempSync(path.join(tmpdir(), "pi-remote-test-"));
  const fake = path.join(dir, "babysit");
  writeFileSync(fake, `#!/usr/bin/env bun
@@ -67,30 +67,21 @@ set({unconfirmed:false,logFail:true}); assert((await call('check',{id})).isError
 set({logFail:false,finish:true}); const done=await call('wait',{id,timeout:'1s',expect:'ready'}); assert(!done.isError);
 const exited=await call('wait',{id,timeout:'1s'}); assert(!exited.isError,JSON.stringify(exited)); assert(exited.content[0].text.includes('remote output')); assert.equal(meta(id).remoteTerminalState,'exited');
 assert(!(await call('kill',{id:b.details.id})).isError);
-set({failLaunch:true,finish:false}); const failed=await call('run',{host:'alpha',name:'uncertain',command:'sleep 10',continueAfterStart:true}); assert(failed.isError); assert(failed.content[0].text.includes('Tracked id: uncertain')); assert(meta('uncertain').remoteId); assert(!(await call('check',{id:'uncertain'})).isError);
+set({failLaunch:true,finish:false}); const failed=await call('run',{host:'alpha',name:'lost-launch',command:'sleep 10',continueAfterStart:true}); assert(failed.isError); assert(failed.content[0].text.includes('failed and is not tracked'),JSON.stringify(failed)); assert(!fs.existsSync(process.env.PI_BABYSIT_DIR+'/meta/lost-launch.json'));
+set({failLaunch:false}); const tracked=await call('run',{host:'alpha',name:'uncertain',command:'sleep 10',continueAfterStart:true}); assert(!tracked.isError,JSON.stringify(tracked)); assert(meta('uncertain').remoteId); assert(!(await call('check',{id:'uncertain'})).isError);
 set({failLaunch:false}); const cancelled=await call('run',{host:'alpha',name:'cancel',command:'sleep 10',foreground:true},AbortSignal.abort()); assert(cancelled.isError); assert.equal(meta('cancel').remoteTerminalState,'killed');
 // Cancelling a live remote wait must not block on the SSH transport process
 // that inherited the CLI's pipes, and must not leave that transport behind.
 set({hangWait:true}); const controller=new AbortController(); const hangStarted=Date.now(); setTimeout(()=>controller.abort(),500); const hung=await call('run',{host:'alpha',name:'hung',command:'sleep 10',foreground:true},controller.signal); const hangElapsed=Date.now()-hangStarted; set({hangWait:false}); assert(hung.isError); assert(hangElapsed<5000,'remote cancellation blocked for '+hangElapsed+'ms'); assert(hung.content[0].text.includes('cleanup confirmed'),JSON.stringify(hung)); assert.equal(meta('hung').remoteTerminalState,'killed'); const transportPid=Number(fs.readFileSync(process.env.FAKE_STATE+'.grandchild','utf8')); let transportAlive=true; for(let i=0;i<20&&transportAlive;i++){try{process.kill(transportPid,0);await new Promise(r=>setTimeout(r,50));}catch{transportAlive=false;}} assert(!transportAlive,'remote transport survived cancellation');
 const detached=await call('run',{host:'alpha',name:'detached',command:'sleep 10',foreground:true,lifecycle:'detached'},AbortSignal.abort()); assert(detached.isError); assert(!meta('detached').remoteTerminalState); assert(!(await call('kill',{id:'detached'})).isError);
 set({unconfirmed:true}); const unverified=await call('run',{host:'alpha',name:'unverified',command:'sleep 10',foreground:true},AbortSignal.abort()); assert(unverified.isError); assert(unverified.content[0].text.includes('could not be verified')); assert(!meta('unverified').killNotificationSuppressed); set({unconfirmed:false}); assert(!(await call('kill',{id:'unverified'})).isError);
-set({malformed:true}); const malformed=await call('run',{host:'alpha',name:'malformed',command:'true',continueAfterStart:true}); assert(malformed.isError); assert(meta('malformed').remoteId); set({malformed:false}); assert(!(await call('kill',{id:'malformed'})).isError);
+set({malformed:true}); const malformed=await call('run',{host:'alpha',name:'malformed',command:'true',continueAfterStart:true}); assert(malformed.isError); assert(!fs.existsSync(process.env.PI_BABYSIT_DIR+'/meta/malformed.json')); set({malformed:false});
 // A tracked worker that a reachable host does not list (never started) can be
 // dismissed with kill instead of staying "running · status unknown" forever.
 const writeMetaFile=(id,value)=>fs.writeFileSync(process.env.PI_BABYSIT_DIR+'/meta/'+id+'.json',JSON.stringify(value));
 writeMetaFile('ghost',{kind:'process',host:'alpha',remoteId:'pi-ghost',name:'ghost',notified:false,startedAt:Date.now()-60000});
 const ghostCheck=await call('check',{id:'ghost'}); assert(!ghostCheck.isError,JSON.stringify(ghostCheck)); assert.equal(meta('ghost').remoteTerminalState,'dead');
 const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes('nothing left to kill'),JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes("not in alpha's babysit registry")); assert(meta('ghost').killNotificationSuppressed);
-// /babysit forget drops local tracking only for sessions kill cannot verify.
-const notices=[]; ctx.ui.notify=(text,level)=>notices.push({text,level}); let confirms=0; ctx.ui.confirm=async()=>{confirms++;return true;};
-const forget=id=>commands.get('babysit').handler('forget '+id,ctx);
-writeMetaFile('ghost-offline',{kind:'process',host:'alpha',remoteId:'pi-ghost-offline',notified:false,startedAt:Date.now()-60000});
-set({offline:true}); assert((await call('kill',{id:'ghost-offline'})).isError); await forget('ghost-offline'); set({offline:false});
-assert.equal(confirms,1); assert(!fs.existsSync(process.env.PI_BABYSIT_DIR+'/meta/ghost-offline.json')); assert(notices.at(-1).text.includes('pi-ghost-offline'),JSON.stringify(notices));
-const live=await call('run',{host:'alpha',name:'live-forget',command:'sleep 10',continueAfterStart:true}); assert(!live.isError,JSON.stringify(live));
-await forget('live-forget'); assert.equal(confirms,1); assert.equal(notices.at(-1).level,'error'); assert(fs.existsSync(process.env.PI_BABYSIT_DIR+'/meta/live-forget.json')); assert(!(await call('kill',{id:'live-forget'})).isError);
-await forget('../x'); assert.equal(notices.at(-1).level,'error'); assert.equal(confirms,1);
-delete ctx.ui.notify; delete ctx.ui.confirm;
 // Widget refreshes are passive: no log commands, input hooks, or terminal rows.
 const logReads=()=>read().calls.filter(c=>c.args.includes('log')).length;
 const beforeWidget=logReads();

@@ -135,8 +135,11 @@ Remote output is a bounded tail (200 lines by default) or CLI `--grep` search
 description; it never fetches or mirrors remote output.
 
 An SSH failure is **unknown status**, not process exit. Remote workers may
-survive disconnects. An uncertain launch keeps its identity and reports the
-tracked id: reconcile it with check/kill rather than blindly retrying. Attached
+survive disconnects. A remote session is tracked only after its launch is
+confirmed (the host returned the expected worker id). A failed or unconfirmed
+launch is reported with a `babysit --host … status` command for inspecting the
+host, and nothing is persisted, so it can never become a session that no query
+resolves. Attached
 foreground interruption stops the local SSH transport immediately (the CLI runs
 in its own process group), then explicitly kills the remote worker and claims cleanup
 only after terminal-state confirmation; unreachable cleanup is reported as
@@ -146,9 +149,8 @@ roots with unresolved remote identities; it never deletes/prunes remote logs.
 After reconnecting, check or kill tracked workers to establish terminal status
 before local retention can collect their metadata.
 
-When a host answers but its registry does not list a tracked worker (an
-uncertain launch that never started, or a record removed on the host) once the
-launch has returned and a 15s registration grace has passed, the session is
+When a host answers but its registry does not list a tracked worker (for
+example a record removed on the host) once a 15s registration grace has passed, the session is
 resolved as `dead` with a "not in the host's babysit registry" note: it sends one
 completion notification, leaves the widget, and becomes collectable. A persisted
 terminal state (`exited`/`killed`, with its exit code, or `dead`) is final, so a
@@ -156,11 +158,13 @@ finished session never reappears as running/unknown while its host is
 unreachable. `babysit_kill` on a `dead` session (local or remote) succeeds
 without a live worker to signal and suppresses its notification.
 
-If a host can no longer be reached at all (renamed alias, retired machine),
-kill cannot verify anything. A human can run `/babysit forget <id>` to drop the
-local tracking after confirmation; it refuses sessions that are confirmed
-running, never kills the remote worker, and prints the `babysit --host … kill`
-command for manual cleanup.
+Remote launches record their absolute `timeout`, which babysit enforces on the
+remote worker itself. When the host cannot be reached and that timeout plus a
+60s grace has elapsed, the worker has necessarily stopped: the session resolves
+as `dead` with a note that exit status and output are unavailable, notifies
+once, and stops being polled. A later successful observation supersedes it.
+Sessions started with `timeout: "none"` (or by older versions) have no such
+bound and stay unknown while the host is unreachable.
 
 The background poller only contacts hosts that still have unsettled tracked
 sessions, and queries each host at most once every 2.5s. When a host keeps failing (SSH error, or none of its tracked
@@ -175,7 +179,6 @@ the host.
 | Command | What it does |
 | ------- | ------------ |
 | `/babysit` | Arrow-key picker over all sessions. Renders an **inline snapshot** (no tmux): running **process** → current rendered screen + recent output + a copy-paste `babysit attach` take-over hint (detach `Ctrl-\ Ctrl-\`); running **subagent** → read-only progress (RPC stdin stays untouchable); finished → summary. Re-run `/babysit` to refresh |
-| `/babysit forget <id>` | Confirm and drop local tracking of a remote session whose host cannot verify it (for example a retired host). Refuses sessions confirmed running; never kills the remote worker and prints the manual `babysit --host … kill` command |
 | `/babysit gc [days]` | Preview and confirm deletion of old Pi-session roots (default 14 days). Active leases, live supervisor/child PIDs, unknown states, the current root, and recent roots are retained; old empty roots are eligible once their lease is gone. Deletion uses a GC lock and atomic rename |
 
 The TUI-only widget below the editor lists all running sessions, newest first,
