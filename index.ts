@@ -31,7 +31,7 @@
  * Widget:       live counts (processes running · subagents working · idle)
  */
 
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
@@ -244,7 +244,7 @@ export function normalizeSession(s: BsSession): BsSession {
 // which for `babysit wait` can be minutes or forever. A streamed async spawn
 // keeps the UI responsive while the child runs. An optional AbortSignal lets a
 // long wait be interrupted (Ctrl-C) by killing the child.
-async function bs(
+function bs(
 	args: string[],
 	opts: {
 		cwd?: string;
@@ -258,15 +258,10 @@ async function bs(
 	const sessionIndex = args.indexOf("-s");
 	const meta = sessionIndex >= 0 ? readMeta(args[sessionIndex + 1]) : null;
 	const host = opts.host ?? meta?.host;
-	// A tracked "remote" host that is actually this machine (written by older
-	// versions, which SSHed to themselves) is served by the local CLI against
-	// the default registry a self-SSH would have used — no SSH round trip that
-	// may not even authenticate.
-	const selfHost = Boolean(host && host !== "local" && (await isSelfHost(host)));
 	if (host && host !== "local") {
 		args = [...args];
 		if (meta?.remoteId) args[sessionIndex + 1] = meta.remoteId;
-		if (!selfHost) args.unshift("--host", host);
+		args.unshift("--host", host);
 	}
 	return new Promise((resolve) => {
 		if (opts.signal?.aborted) {
@@ -278,10 +273,7 @@ async function bs(
 			if (value === undefined) delete env[name];
 			else env[name] = value;
 		}
-		// A self-routed remote session lives in babysit's default registry (what a
-		// non-interactive SSH login would use), never in this Pi namespace.
-		if (selfHost) delete env.BABYSIT_DIR;
-		else env.BABYSIT_DIR = ROOT;
+		env.BABYSIT_DIR = ROOT;
 		// Own a process group: remote commands run `ssh` as a grandchild that
 		// shares our pipes, so signalling only the CLI would leave the transport
 		// alive and `close` (and therefore cancellation) blocked on it.
@@ -1018,13 +1010,6 @@ function writeMeta(id: string, m: Meta): boolean {
 		}
 		return false;
 	}
-}
-
-function removeMeta(id: string): void {
-	const target = path.join(metaDir(), `${id}.json`);
-	metaCache.delete(target);
-	settledSessionIds.delete(id);
-	fs.rmSync(target, { force: true });
 }
 
 export function claimFileOnce(file: string, payload: string): boolean {
@@ -2592,93 +2577,6 @@ export function validateProcessHost(host?: string): void {
 	}
 }
 
-/** Names and addresses under which this machine can be the target of `ssh`. */
-export interface LocalIdentity {
-	user: string;
-	hostnames: string[];
-	addresses: string[];
-}
-
-export function localIdentity(): LocalIdentity {
-	const full = os.hostname().toLowerCase();
-	const addresses = new Set<string>();
-	for (const list of Object.values(os.networkInterfaces())) {
-		for (const entry of list ?? []) addresses.add(entry.address.toLowerCase().replace(/%.*$/, ""));
-	}
-	let user = process.env.USER ?? "";
-	try {
-		user = os.userInfo().username;
-	} catch {
-		/* keep $USER */
-	}
-	return { user, hostnames: [...new Set([full, full.split(".")[0], "localhost"])], addresses: [...addresses] };
-}
-
-/** Short hostname shown to the model so it does not SSH to the machine it runs on. */
-export const LOCAL_HOSTNAME = os.hostname().split(".")[0];
-
-/**
- * Whether resolved `ssh -G <host>` output points at this machine as the current
- * user. Conservative: another user, a non-default port (often a container or
- * tunnel), or any proxy means a real SSH hop to somewhere else.
- */
-export function sshConfigTargetsLocalMachine(sshConfig: string, local: LocalIdentity): boolean {
-	const values = new Map<string, string>();
-	for (const line of sshConfig.split("\n")) {
-		const match = /^(\S+)\s+(.*)$/.exec(line.trim());
-		if (match && !values.has(match[1].toLowerCase())) values.set(match[1].toLowerCase(), match[2].trim());
-	}
-	const hostname = values.get("hostname")?.toLowerCase().replace(/^\[(.*)\]$/, "$1");
-	if (!hostname || values.get("user") !== local.user || (values.get("port") ?? "22") !== "22") return false;
-	for (const key of ["proxyjump", "proxycommand"]) {
-		const value = values.get(key);
-		if (value && value.toLowerCase() !== "none") return false;
-	}
-	return local.hostnames.includes(hostname) || local.addresses.includes(hostname);
-}
-
-const selfHostCache = new Map<string, Promise<boolean>>();
-
-/**
- * Whether an SSH destination is this machine. Resolved with `ssh -G` (local
- * config evaluation, no network) using the same `BABYSIT_SSH` override the
- * babysit CLI uses, and cached per destination. Any failure means "not self",
- * which preserves the ordinary remote path.
- */
-export function isSelfHost(host: string): Promise<boolean> {
-	if (host === "local") return Promise.resolve(true);
-	let cached = selfHostCache.get(host);
-	if (!cached) {
-		cached = new Promise<boolean>((resolve) => {
-			const ssh = process.env.BABYSIT_SSH || "ssh";
-			execFile(ssh, ["-G", "--", host], { timeout: 3_000, encoding: "utf8" }, (error, stdout) => {
-				if (error) return resolve(false);
-				try {
-					resolve(sshConfigTargetsLocalMachine(stdout, localIdentity()));
-				} catch {
-					resolve(false);
-				}
-			});
-		});
-		selfHostCache.set(host, cached);
-	}
-	return cached;
-}
-
-/**
- * OpenSSH errors that occur before a session channel exists (name resolution,
- * TCP connect, host key, authentication). With one of these the remote command
- * was never sent, so a failed launch definitely started nothing.
- */
-export function sshFailedBeforeSession(stderr: string): boolean {
-	return (
-		/^ssh: Could not resolve hostname /m.test(stderr) ||
-		/^ssh: connect to host \S+ port \d+: /m.test(stderr) ||
-		/^\S+: Permission denied \([^)]*\)\.?\s*$/m.test(stderr) ||
-		/^Host key verification failed\.\s*$/m.test(stderr)
-	);
-}
-
 export function remoteProcessCommand(command: string, cwd?: string, env: Record<string, string | undefined> = {}): string {
 	const assignments = Object.entries(env).filter(([key, value]) => value !== undefined && key !== "PI_SESSION_FILE" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)).map(([key, value]) => `${key}=${shq(value!)}`);
 	return `${cwd !== undefined ? `cd ${shq(cwd)} && ` : ""}exec env ${assignments.join(" ")} sh -c ${shq(command)}`;
@@ -2695,35 +2593,42 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 	const reservedId = remote ? await reserveUniqueSessionId(opts.name ?? "remote-proc") : opts.name ? await reserveUniqueSessionId(opts.name) : undefined;
 	const remoteId = remote ? remoteProcessId(ROOT) : undefined;
 	if (reservedId) bsArgs.push("--id", remoteId ?? reservedId);
-	if (remote && !writeMeta(reservedId!, { kind: "process", host: opts.host, remoteId, name: opts.name ?? reservedId, description: opts.description, command: opts.command, notificationGroup: opts.notificationGroup, notified: false, startedAt: Date.now(), timeoutMs: parseDurMs(opts.timeout) ?? undefined })) {
-		reservedSessionIds.delete(reservedId!);
-		return { error: "Cannot persist remote identity; process was not started." };
-	}
 	bsArgs.push("--", remote ? "sh" : SHELL, "-c", remote ? remoteProcessCommand(opts.command, opts.cwd, opts.env) : opts.command);
 
 	let r: Awaited<ReturnType<typeof bs>>;
-	// Until the launch returns (plus the registration grace), a worker missing
-	// from the host's registry is not evidence that it never started.
-	if (remote) pendingRemoteStarts.set(reservedId!, Number.POSITIVE_INFINITY);
 	try {
 		r = await bs(bsArgs, { cwd: remote ? undefined : opts.cwd, env: remote ? undefined : opts.env, host: opts.host });
 	} finally {
-		if (reservedId) reservedSessionIds.delete(reservedId);
-		if (remote) pendingRemoteStarts.set(reservedId!, Date.now());
+		if (reservedId && !remote) reservedSessionIds.delete(reservedId);
 	}
 	if (remote) {
-		if (r.code !== 0 && sshFailedBeforeSession(r.stderr)) {
-			// SSH never opened a session, so nothing can be running remotely. Tracking
-			// it would only leave a "status unknown" session that can never resolve.
-			pendingRemoteStarts.delete(reservedId!);
-			removeMeta(reservedId!);
-			return { error: `SSH to ${opts.host} failed before the command was sent; nothing was started or tracked: ${(r.stderr || r.stdout).trim()}` };
-		}
-		if (r.code !== 0) return { error: `Remote launch on ${opts.host} is unverified: ${r.stderr || r.stdout}. Tracked id: ${reservedId}; use check/kill to reconcile. Do not blindly retry.` };
+		// Track a remote worker only once its launch is confirmed. A failed or
+		// unconfirmed launch is reported, never persisted: tracking it would leave a
+		// session that no later query can resolve.
 		try {
-			if (JSON.parse(r.stdout).id !== remoteId) throw new Error("unexpected remote id");
-		} catch { return { error: `Remote launch response is unverified on ${opts.host}; tracked id: ${reservedId}. Use check/kill to reconcile; do not retry.` }; }
-		return { id: reservedId! };
+			const launchError =
+				r.code !== 0
+					? (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output)`
+					: (() => {
+							try {
+								return JSON.parse(r.stdout).id === remoteId ? undefined : `unexpected launch response: ${r.stdout.trim()}`;
+							} catch {
+								return `unexpected launch response: ${r.stdout.trim() || "(empty)"}`;
+							}
+						})();
+			if (launchError) {
+				return { error: `Remote launch on ${opts.host} failed and is not tracked: ${launchError}\nIf the host may still have started it, inspect it there: ${shq(BABYSIT_BIN)} --host ${shq(opts.host!)} status -s ${shq(remoteId!)}` };
+			}
+			const meta: Meta = { kind: "process", host: opts.host, remoteId, name: opts.name ?? reservedId, description: opts.description, command: opts.command, notificationGroup: opts.notificationGroup, notified: false, startedAt: Date.now(), timeoutMs: parseDurMs(opts.timeout) ?? undefined };
+			if (!writeMeta(reservedId!, meta)) {
+				const killed = await bs(["kill", "-s", remoteId!, "--json"], { host: opts.host });
+				return { error: `Cannot persist remote identity for the worker started on ${opts.host}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
+			}
+			pendingRemoteStarts.set(reservedId!, Date.now());
+			return { id: reservedId! };
+		} finally {
+			reservedSessionIds.delete(reservedId!);
+		}
 	}
 	if (r.code !== 0) {
 		return {
@@ -4652,7 +4557,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		parameters: Type.Object({
 			description: descriptionSchema,
-			host: Type.Optional(Type.String({ description: `Process SSH destination/config alias (default local). This machine is \`${LOCAL_HOSTNAME}\`: omit host to run here. Remote subagents are unsupported.` })),
+			host: Type.Optional(Type.String({ description: "Process SSH destination/config alias (default local). Remote subagents are unsupported." })),
 			cwd: Type.Optional(Type.String({ description: "Process working directory. Remote default is login home; never inferred from local cwd." })),
 			command: Type.Optional(
 				Type.String({
@@ -4788,14 +4693,7 @@ export default function (pi: ExtensionAPI) {
 			const timeout = resolveRunTimeout(params.timeout, isSubagent, waitsInline);
 			await requireBabysit();
 			validateProcessHost(params.host);
-			// A host that resolves to this machine runs locally: SSH to oneself may not
-			// even authenticate, and a failed self-launch would be tracked as unknown.
-			const requestedHost = params.host && params.host !== "local" ? params.host : undefined;
-			const selfHost = requestedHost !== undefined && (await isSelfHost(requestedHost));
-			const host = selfHost ? undefined : requestedHost;
-			const selfHostNote = selfHost
-				? `Host "${requestedHost}" is this machine, so the command ran locally (default cwd: login home). Omit host for this machine.\n`
-				: "";
+			const host = params.host && params.host !== "local" ? params.host : undefined;
 			if (isSubagent && (params.cwd !== undefined || host)) throw new Error("host/cwd are process-only options; remote subagents are not supported.");
 			if (host && params.retryOnWorkerDeath) throw new Error("Remote automatic launch retries are unsupported; reconcile the tracked session explicitly.");
 			if (isSubagent && !params.task) {
@@ -4903,8 +4801,7 @@ export default function (pi: ExtensionAPI) {
 					name: params.name,
 					command: params.command as string,
 					host,
-					// Keep the remote contract (login home) when the host turned out to be local.
-					cwd: params.cwd ?? (host ? undefined : selfHost ? os.homedir() : ctx.cwd),
+					cwd: params.cwd ?? (host ? undefined : ctx.cwd),
 					timeout,
 					idleTimeout: params.idleTimeout,
 					pty: params.pty ?? true,
@@ -4914,7 +4811,7 @@ export default function (pi: ExtensionAPI) {
 				let res = await spawnProcess(spawnOpts);
 				if ("error" in res) {
 					return {
-						content: [{ type: "text", text: `${selfHostNote}Failed to start process: ${res.error}` }],
+						content: [{ type: "text", text: `Failed to start process: ${res.error}` }],
 						isError: true,
 						details: {},
 					};
@@ -4944,7 +4841,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					if (ctx.hasUI) await refreshWidget(ctx);
 					return {
-						content: [{ type: "text", text: `${selfHostNote}${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
+						content: [{ type: "text", text: `${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
 						isError: !outcome.ok,
 						details: {
 							id: res.id,
@@ -4982,7 +4879,7 @@ export default function (pi: ExtensionAPI) {
 					const outcome = await waitForExit(res.id, null, _signal, undefined, outputSelection);
 					await refreshWidget(ctx);
 					return {
-						content: [{ type: "text", text: `${selfHostNote}${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
+						content: [{ type: "text", text: `${retried ? "Retried once after external worker death.\n" : ""}${outcome.text}` }],
 						isError: !outcome.ok,
 						details: {
 							id: res.id,
@@ -5006,7 +4903,7 @@ export default function (pi: ExtensionAPI) {
 						{
 							type: "text",
 							text:
-								`${selfHostNote}${retried ? "Retried once after external worker death.\n" : ""}` +
+								`${retried ? "Retried once after external worker death.\n" : ""}` +
 								`Process started (id: ${res.id}). ${NOTIFY_MARKER}\nDescription: ${escapeCommandForDisplay(description)}\nLog: ${logPath(res.id)}\n${nextStep}\n` +
 								`Inspect: babysit_check { description: "Inspect session output", id: "${res.id}" } (screen: true for TUIs) · ` +
 								`Wait: babysit_wait { description: "Wait for completion", id: "${res.id}" } · Kill: babysit_kill { description: "Stop this session", id: "${res.id}" }\n` +
@@ -6006,55 +5903,13 @@ export default function (pi: ExtensionAPI) {
 		return sessions[labels.indexOf(choice)];
 	};
 
-	// Human escape hatch for a tracked remote session whose host can no longer
-	// answer (renamed alias, decommissioned machine). kill cannot verify such a
-	// session, so it would otherwise stay "running · status unknown" forever.
-	// Only local tracking is dropped; the remote worker, if any, is untouched.
-	const forgetRemoteSession = async (id: string, ctx: ExtensionContext): Promise<void> => {
-		if (!id || /[\\/]/.test(id) || id === "." || id === "..") {
-			ctx.ui.notify("Usage: /babysit forget <id>", "error");
-			return;
-		}
-		const meta = readMeta(id);
-		if (!meta?.host || !meta.remoteId) {
-			ctx.ui.notify(
-				`${id} is not a tracked remote session. Use babysit_kill for local sessions.`,
-				"error",
-			);
-			return;
-		}
-		const lookup = await lookupStatus(id);
-		if (!lookup.error && lookup.session?.state === "running") {
-			ctx.ui.notify(`${id} is running on ${meta.host}; kill it with babysit_kill instead.`, "error");
-			return;
-		}
-		const status = lookup.error ? `unknown (${lookup.error})` : (lookup.session?.state ?? "not found");
-		const remoteKill = `${shq(BABYSIT_BIN)} --host ${shq(meta.host)} kill -s ${shq(meta.remoteId)}`;
-		const confirmed = await ctx.ui.confirm(
-			"Forget remote babysit session?",
-			`${id} on ${meta.host} (remote worker ${meta.remoteId})\nStatus: ${status}\n` +
-				"Only local tracking is removed; a remote worker that still exists is NOT killed.",
-		);
-		if (!confirmed) return;
-		try {
-			removeMeta(id);
-		} catch (error) {
-			ctx.ui.notify(`Could not forget ${id}: ${error instanceof Error ? error.message : String(error)}`, "error");
-			return;
-		}
-		settledSessionIds.delete(id);
-		pendingRemoteStarts.delete(id);
-		await refreshWidget(ctx);
-		ctx.ui.notify(`Forgot ${id}. If the remote worker may still exist, run: ${remoteKill}`, "info");
-	};
-
 	// ----- /babysit -----------------------------------------------------------
 	// Arrow up/down picker over all sessions (like /stash). Renders an INLINE
 	// snapshot (no tmux): running process → current rendered screen + recent
 	// output + a copy-paste `babysit attach` take-over hint; running subagent →
 	// read-only progress; finished → summary. Re-run to refresh.
 	pi.registerCommand("babysit", {
-		description: "Pick a session to inspect; /babysit gc [days] removes old terminal roots; /babysit forget <id> drops an unreachable remote session",
+		description: "Pick a session to inspect; /babysit gc [days] removes old terminal roots",
 		handler: async (args, ctx) => {
 			const command = args.trim();
 			if (command === "gc" || command.startsWith("gc ")) {
@@ -6090,12 +5945,8 @@ export default function (pi: ExtensionAPI) {
 				);
 				return;
 			}
-			if (command === "forget" || command.startsWith("forget ")) {
-				await forgetRemoteSession(command.slice("forget".length).trim(), ctx);
-				return;
-			}
 			if (command) {
-				ctx.ui.notify("Usage: /babysit, /babysit gc [days], or /babysit forget <id>", "error");
+				ctx.ui.notify("Usage: /babysit or /babysit gc [days]", "error");
 				return;
 			}
 			const picked = await pickSession(ctx);

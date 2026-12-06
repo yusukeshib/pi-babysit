@@ -1,0 +1,127 @@
+import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { REMOTE_TIMEOUT_GRACE_MS, remoteTimeoutElapsed } from "./index.ts";
+
+test("a remote timeout bounds how long an unreachable worker can run", () => {
+	const startedAt = 1_000_000;
+	expect(remoteTimeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_000 + REMOTE_TIMEOUT_GRACE_MS)).toBe(false);
+	expect(remoteTimeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_001 + REMOTE_TIMEOUT_GRACE_MS)).toBe(true);
+	// Unbounded (`timeout: none`) and legacy metadata never resolve this way.
+	expect(remoteTimeoutElapsed({ startedAt }, Number.MAX_SAFE_INTEGER)).toBe(false);
+	expect(remoteTimeoutElapsed({ timeoutMs: 1 }, Number.MAX_SAFE_INTEGER)).toBe(false);
+});
+
+function runScenario(prefix: string, fakeBabysit: string, metas: Record<string, object>, body: string): void {
+	const dir = mkdtempSync(path.join(tmpdir(), prefix));
+	const calls = path.join(dir, "calls.jsonl");
+	const fake = path.join(dir, "babysit");
+	writeFileSync(
+		fake,
+		`#!/usr/bin/env bun
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+let host = 'local'; if (args[0] === '--host') { host = args[1]; args.splice(0, 2); }
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ host, args, cwd: process.cwd(), dir: process.env.BABYSIT_DIR ?? null }) + '\\n');
+if (args[0] === '--version') { console.log('babysit 0.14.8'); process.exit(0); }
+${fakeBabysit}
+`,
+		{ mode: 0o755 },
+	);
+	const root = path.join(dir, "root");
+	const meta = path.join(root, "fake", "meta");
+	mkdirSync(meta, { recursive: true });
+	for (const [id, value] of Object.entries(metas)) writeFileSync(path.join(meta, `${id}.json`), JSON.stringify(value));
+	const script = path.join(dir, "scenario.ts");
+	writeFileSync(
+		script,
+		`
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
+const tools = new Map(); const hooks = new Map(); const messages = [];
+extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand(){},registerMessageRenderer(){},getActiveTools:()=>[],setActiveTools(){},getThinkingLevel:()=>'low',sendMessage:m=>messages.push(m)});
+let widget;
+const ctx={hasUI:true,mode:'tui',ui:{notify(){},setWidget(_name,factory){widget=typeof factory==='function'?factory({requestRender(){}}):undefined;},theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s}},cwd:'/local/does-not-exist',isIdle:()=>true,sessionManager:{getSessionId:()=>'fake',getSessionFile:()=>'/tmp/s.jsonl'},model:{provider:'t',id:'t'}};
+const call=async(name,args)=>{try {return await tools.get('babysit_'+name).execute('call',{description:'Verify remote '+name,...args},undefined,undefined,ctx);} catch(e){return {isError:true,content:[{text:e.message}],details:{}};}};
+const callLog=()=>fs.readFileSync(${JSON.stringify(calls)},'utf8').trim().split('\\n').map(l=>JSON.parse(l));
+const metaPath=id=>${JSON.stringify(meta)}+'/'+id+'.json';
+const readMeta=id=>JSON.parse(fs.readFileSync(metaPath(id),'utf8'));
+await hooks.get('session_start')({}, ctx);
+${body}
+await hooks.get('session_shutdown')({ reason: 'reload' });
+console.log('remote zombie scenario passed');
+`,
+	);
+	try {
+		const result = spawnSync(process.execPath, [script], {
+			cwd: import.meta.dir,
+			env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
+			encoding: "utf8",
+			timeout: 60_000,
+		});
+		expect(result.status, result.stdout + result.stderr).toBe(0);
+		expect(result.stdout).toContain("remote zombie scenario passed");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("a failed or unconfirmed remote launch is never tracked", () => {
+	runScenario(
+		"pi-remote-launch-",
+		`
+if (args[0] === 'run' && host === 'denied') { console.error('Error: remote run outcome is unknown for session x\\n' + 'me@denied: Permission denied (publickey).'); process.exit(1); }
+if (args[0] === 'run' && host === 'lost') { console.error('Error: remote run outcome is unknown for session x\\nConnection to lost closed by remote host.'); process.exit(1); }
+if (args[0] === 'run' && host === 'garbled') { console.log('not json'); process.exit(0); }
+if (args[0] === 'run' && host === 'good') { console.log(JSON.stringify({ id: args[args.indexOf('--id') + 1] })); process.exit(0); }
+if (args[0] === 'list') { console.log(host === 'good' ? '[{"id":"x","state":"running","alive":true}]' : '[]'); process.exit(0); }
+console.error('unexpected ' + args.join(' ')); process.exit(1);
+`,
+		{},
+		`
+// Whatever the failure, an unconfirmed launch is reported and not persisted.
+for (const host of ['denied', 'lost', 'garbled']) {
+	const result = await call('run', { host, name: host, command: 'true', continueAfterStart: true });
+	assert(result.isError && result.content[0].text.includes('failed and is not tracked'), JSON.stringify(result));
+	assert(!fs.existsSync(metaPath(host)), host + ' left tracking behind');
+}
+const ok = await call('run', { host: 'good', name: 'good', command: 'true', continueAfterStart: true });
+assert(!ok.isError, JSON.stringify(ok));
+assert.equal(readMeta('good').host, 'good');
+assert.equal(readMeta('good').timeoutMs, 60_000);
+`,
+	);
+}, 40_000);
+
+test("poller resolves unreachable sessions once their timeout has elapsed", () => {
+	const now = Date.now();
+	runScenario(
+		"pi-remote-poll-",
+		`
+if (host === 'beta') { console.error('ssh: connect to host beta port 22: Connection refused'); process.exit(255); }
+if (args[0] === 'list') { console.log('[]'); process.exit(0); }
+console.error('error: session not found'); process.exit(1);
+`,
+		{
+			"timed-out": { kind: "process", host: "beta", remoteId: "remote-timed-out", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
+			"still-bounded": { kind: "process", host: "beta", remoteId: "remote-bounded", notified: false, startedAt: now, timeoutMs: 3_600_000 },
+			unbounded: { kind: "process", host: "beta", remoteId: "remote-unbounded", notified: false, startedAt: now - 300_000 },
+		},
+		`
+await new Promise(r => setTimeout(r, 4_000));
+const widgetText = widget ? widget.render(200).join('\\n') : '';
+assert.equal(readMeta('timed-out').remoteTerminalState, 'dead');
+assert(readMeta('timed-out').remoteTerminalNote.includes('timeout has elapsed'), readMeta('timed-out').remoteTerminalNote);
+assert.equal(readMeta('still-bounded').remoteTerminalState, undefined);
+assert.equal(readMeta('unbounded').remoteTerminalState, undefined);
+const text = JSON.stringify(messages);
+assert(text.includes('timed-out'), text);
+assert(!text.includes('still-bounded') && !text.includes('unbounded'), text);
+assert(!widgetText.includes('timed-out'), widgetText);
+assert(widgetText.includes('still-bounded') && widgetText.includes('unbounded') && widgetText.includes('status unknown'), widgetText);
+`,
+	);
+}, 40_000);
