@@ -22,7 +22,7 @@ writeFileSync(cli, `#!/usr/bin/env bun
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.14.7');
+if (args[0] === '--version') console.log('babysit 0.15.0');
 else { console.error('unexpected command: ' + args.join(' ')); process.exit(1); }
 `, { mode: 0o755 });
 const script = path.join(dir, "scenario.ts");

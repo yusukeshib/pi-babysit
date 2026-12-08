@@ -13,7 +13,7 @@ It retires both `@mjakl/pi-processes` (the `process` tool) and the old
 pi install npm:@yusukeshib/pi-babysit
 ```
 
-Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.13.0 or
+Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.15.0 or
 newer** (the extension does **not** auto-install it):
 
 ```sh
@@ -22,7 +22,7 @@ cargo install --git https://github.com/yusukeshib/babysit
 
 or grab a prebuilt binary from the
 [releases](https://github.com/yusukeshib/babysit/releases) and put it on your
-`PATH`. If it is missing or older than 0.13.0, every tool and the `/babysit`
+`PATH`. If it is missing or older than 0.15.0, every tool and the `/babysit`
 command fail with upgrade instructions.
 
 ## The model
@@ -106,8 +106,8 @@ execution.
 
 ## Remote processes over SSH
 
-Install a `babysit` CLI with `--host` support on both machines (tested with
-local 0.14.5 and remote 0.14.6), and configure non-interactive SSH access.
+Install `babysit` 0.15.0 or newer on both machines, and configure
+non-interactive SSH access. An older remote babysit is reported as such.
 SSH aliases, keys, known hosts, and ProxyJump are handled by babysit/SSH;
 pi-babysit does not install remote software or copy credentials.
 
@@ -121,25 +121,28 @@ babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
 
 `host` omitted (or `"local"`) preserves local behavior. `cwd` is process-only:
 local default is Pi's cwd; remote default is the remote login home, **never**
-the local checkout. Remote commands use POSIX `sh`, with quoted cwd and Pi
-metadata environment values; the local `PI_SESSION_FILE` and shell path are
-not forwarded. Remote subagents and `retryOnWorkerDeath` are explicitly unsupported.
+the local checkout. Remote commands use POSIX `sh`; cwd and Pi metadata
+environment values are passed as babysit `--cwd`/`--env` arguments (visible in
+remote process listings, so never pass secrets that way). The local
+`PI_SESSION_FILE` and shell path are not forwarded. Remote subagents and `retryOnWorkerDeath` are explicitly unsupported.
 
-The returned Pi id persists a host and unique, Pi-namespaced remote worker id.
-Check/send/wait/kill, PTY screens/keys, completion notifications, and mixed-host
-waits use this mapping; manual remote sessions are never adopted or killed.
+A remote session has the same id on the host as in Pi. Each Pi session uses its
+own babysit state root on every remote host, `~/.pi-babysit-remote/<pi-session-id>`,
+so manual remote sessions (in `~/.babysit`) are never listed, adopted, or killed.
+Status comes from one persistent `babysit --host … events` connection per host,
+which pushes registry changes; explicit checks add a sync barrier on it.
 Resume the same Pi session to reconnect. Remote logs stay remote: results show
-an executable `babysit --host … log -s …` locator instead of a local file path.
+an executable `babysit --host … --dir … log -s …` locator instead of a local file path.
 Remote output is a bounded tail (200 lines by default) or CLI `--grep` search
 (no local line numbers). The passive widget shows host/state and the session
 description; it never fetches or mirrors remote output.
 
 An SSH failure is **unknown status**, not process exit. Remote workers may
-survive disconnects. A remote session is tracked only after its launch is
-confirmed (the host returned the expected worker id). A failed or unconfirmed
-launch is reported with a `babysit --host … status` command for inspecting the
-host, and nothing is persisted, so it can never become a session that no query
-resolves. Attached
+survive disconnects. A remote session is tracked only after babysit confirmed
+its registration. If the SSH reply to a launch is lost, the host's registry
+decides whether the worker exists. A failed launch is reported with a
+`babysit --host … --dir … status` command for inspecting the host, and nothing
+is persisted, so it can never become a session that no query resolves. Attached
 foreground interruption stops the local SSH transport immediately (the CLI runs
 in its own process group), then explicitly kills the remote worker and claims cleanup
 only after terminal-state confirmation; unreachable cleanup is reported as
@@ -150,7 +153,7 @@ After reconnecting, check or kill tracked workers to establish terminal status
 before local retention can collect their metadata.
 
 When a host answers but its registry does not list a tracked worker (for
-example a record removed on the host) once a 15s registration grace has passed, the session is
+example a record removed on the host), the session is
 resolved as `dead` with a "not in the host's babysit registry" note: it sends one
 completion notification, leaves the widget, and becomes collectable. A persisted
 terminal state (`exited`/`killed`, with its exit code, or `dead`) is final, so a
@@ -163,13 +166,13 @@ remote worker itself. When the host cannot be reached and that timeout plus a
 60s grace has elapsed, the worker has necessarily stopped: the session resolves
 as `dead` with a note that exit status and output are unavailable, notifies
 once, and stops being polled. A later successful observation supersedes it.
-Sessions started with `timeout: "none"` (or by older versions) have no such
+Sessions started with `timeout: "none"` have no such
 bound and stay unknown while the host is unreachable.
 
-The background poller only contacts hosts that still have unsettled tracked
-sessions, and queries each host at most once every 2.5s. When a host keeps failing (SSH error, or none of its tracked
-sessions can be found), the poller retries it with backoff (free for two
-consecutive failures, then 5s doubling up to 60s) and sleeps while such sessions
+The background poller only connects to hosts that still have unsettled tracked
+sessions and reads their pushed registry snapshot without a round trip. When a
+host's connection keeps failing, the poller re-dials it at most once every 2.5s, with backoff (free for two
+consecutive failures, then 5s doubling up to 60s), and sleeps while such sessions
 are the only pending work. Unless a terminal state was persisted earlier, their
 status stays "unknown"; an SSH failure is never reported as an exit. Explicit `babysit_check`/`wait`/`kill` calls always query
 the host.
@@ -415,7 +418,7 @@ session totals.
 | `PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES` | `8000` | hard cap for one aggregated completion notification |
 | `PI_BABYSIT_ALLOW_BASH` | unset | set to `1` to bypass direct-Bash redirection (emergency escape hatch) |
 
-Requires `babysit` 0.13.0 or newer and `pi` on `PATH`. The extension does **not**
+Requires `babysit` 0.15.0 or newer and `pi` on `PATH`. The extension does **not**
 auto-install `babysit`: if the binary is missing or too old, every tool and the
 `/babysit` command fail with install instructions (`cargo install --git
 https://github.com/yusukeshib/babysit` or a prebuilt release), and a warning is

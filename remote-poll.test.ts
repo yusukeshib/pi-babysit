@@ -7,7 +7,7 @@ import path from "node:path";
 // Runs the extension's background poller for `waitMs` against a fake babysit
 // CLI where `beta` is unreachable, `alpha` lists one exited worker, and every
 // other host lists nothing. `metas` seeds the session's metadata directory and
-// `assertions` runs after shutdown with `lines`, `lists`, `messages`,
+// `assertions` runs after shutdown with `lines`, `connects`, `messages`,
 // `widgetText`, and `readMeta(id)` in scope.
 function runPollScenario(metas: Record<string, object>, waitMs: number, assertions: string): void {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi-remote-poll-"));
@@ -19,10 +19,18 @@ function runPollScenario(metas: Record<string, object>, waitMs: number, assertio
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 let host = 'local'; if (args[0] === '--host') { host = args[1]; args.splice(0, 2); }
+if (args[0] === '--dir') args.splice(0, 2);
 fs.appendFileSync(${JSON.stringify(calls)}, host + ' ' + args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.14.7');
+if (args[0] === '--version') console.log('babysit 0.15.0');
 else if (host === 'beta') { console.error('ssh: connect to host beta: Connection refused'); process.exit(255); }
-else if (args[0] === 'list') console.log(JSON.stringify(host === 'alpha' ? [{ id: 'remote-done', state: 'exited', exit_code: 0, alive: false }] : []));
+else if (args[0] === 'events') {
+	const emit = value => console.log(JSON.stringify(value));
+	emit({ type: 'hello', protocol: 1 });
+	emit({ type: 'snapshot', sessions: host === 'alpha' ? [{ id: 'done', state: 'exited', exit_code: 0, alive: false }] : [] });
+	const rl = (await import('node:readline')).createInterface({ input: process.stdin });
+	rl.on('line', line => emit({ type: 'synced', sync: JSON.parse(line).sync }));
+	await new Promise(resolve => rl.on('close', resolve));
+}
 else { console.error('error: session not found'); process.exit(1); }
 `,
 		{ mode: 0o755 },
@@ -47,7 +55,7 @@ await new Promise(r => setTimeout(r, ${waitMs}));
 const widgetText = widget ? widget.render(200).join('\\n') : '';
 await hooks.get('session_shutdown')({ reason: 'reload' });
 const lines = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n');
-const lists = host => lines.filter(l => l === host + ' list --json').length;
+const connects = host => lines.filter(l => l === host + ' events').length;
 const readMeta = id => JSON.parse(fs.readFileSync(${JSON.stringify(meta)} + '/' + id + '.json', 'utf8'));
 ${assertions}
 console.log('remote poll scenario passed');
@@ -67,18 +75,18 @@ console.log('remote poll scenario passed');
 	}
 }
 
-// The background poller must not SSH to hosts whose tracked sessions are all
+// The background poller must not contact hosts whose tracked sessions are all
 // settled, and must back off hosts that cannot be reached. A terminal state
 // persisted before the outage stays final instead of reverting to "unknown".
 test("poller skips settled remote hosts and backs off unreachable ones", () => {
 	runPollScenario(
 		{
-			done: { kind: "process", host: "alpha", remoteId: "remote-done", remoteTerminalState: "exited", notified: true },
-			lost: { kind: "process", host: "beta", remoteId: "remote-lost" },
+			done: { kind: "process", host: "alpha", registryDir: "~/r", remoteTerminalState: "exited", notified: true },
+			lost: { kind: "process", host: "beta", registryDir: "~/r" },
 			"finished-offline": {
 				kind: "process",
 				host: "beta",
-				remoteId: "remote-finished",
+				registryDir: "~/r",
 				remoteTerminalState: "exited",
 				remoteExitCode: 3,
 				notified: true,
@@ -87,13 +95,13 @@ test("poller skips settled remote hosts and backs off unreachable ones", () => {
 		16_000,
 		`
 // The settled alpha session is observed at most once, then never again.
-assert(lists('alpha') <= 1, 'alpha queried ' + lists('alpha') + ' times');
-// Remote hosts are queried at most once per 2.5s even though local ticks are
-// faster. Without backoff beta would be queried 7 times in 16s; with it the
-// third failure defers the next query by 5s and the fourth by 10s.
-assert(lists('beta') >= 3 && lists('beta') <= 4, 'beta queried ' + lists('beta') + ' times');
+assert(connects('alpha') <= 1, 'alpha dialed ' + connects('alpha') + ' times');
+// A lost host is re-dialed at most once per 2.5s even though local ticks are
+// faster. Without backoff beta would be dialed 7 times in 16s; with it the
+// third failure defers the next attempt by 5s and the fourth by 10s.
+assert(connects('beta') >= 3 && connects('beta') <= 4, 'beta dialed ' + connects('beta') + ' times');
 // Local status is read from disk, never through the CLI.
-assert.equal(lists('local'), 0);
+assert(!lines.some(l => l.startsWith('local ') && l !== 'local --version'), lines.join('\\n'));
 assert.equal(messages.length, 0, JSON.stringify(messages));
 // The unreachable session stays unknown; the finished one never reappears as running.
 assert(widgetText.includes('lost') && widgetText.includes('status unknown'), widgetText);
@@ -102,26 +110,28 @@ assert(!widgetText.includes('finished-offline'), widgetText);
 	);
 }, 40_000);
 
-// A reachable host that does not list a tracked worker (an unverified launch
-// that never started, or a record removed on the host) resolves it as dead
-// once, instead of showing "running · status unknown" forever.
-test("poller resolves a remote worker missing from a reachable host", () => {
+// A reachable host that does not list a tracked worker (its record was removed
+// on the host) resolves it as dead once, with no registration grace: launches
+// are tracked only after babysit registered them. Metadata from before
+// pi-babysit 0.10.0 is resolved locally without contacting its host.
+test("poller resolves missing and legacy remote workers", () => {
 	runPollScenario(
 		{
-			missing: { kind: "process", host: "gamma", remoteId: "remote-missing", notified: false, startedAt: Date.now() - 60_000 },
-			// Still inside the registration grace window: not yet evidence of absence.
-			fresh: { kind: "process", host: "gamma", remoteId: "remote-fresh", notified: false, startedAt: Date.now() + 60_000 },
+			missing: { kind: "process", host: "gamma", registryDir: "~/r", notified: false, startedAt: Date.now() },
+			legacy: { kind: "process", host: "delta", remoteId: "pi-old", notified: false, startedAt: Date.now() },
 		},
 		3_000,
 		`
-assert.equal(messages.length, 1, JSON.stringify(messages));
-assert(messages[0].content.includes('"missing"'), JSON.stringify(messages));
-assert(messages[0].content.includes("not in gamma's babysit registry"), JSON.stringify(messages));
+const text = JSON.stringify(messages);
+assert(text.includes('missing') && text.includes("not in gamma's babysit registry"), text);
+assert(text.includes('legacy') && text.includes('no longer tracked') && text.includes('pi-old'), text);
 assert.equal(readMeta('missing').remoteTerminalState, 'dead');
 assert.equal(readMeta('missing').notified, true);
-assert.equal(readMeta('fresh').remoteTerminalState, undefined);
-assert(!widgetText.includes('missing'), widgetText);
-assert(widgetText.includes('fresh') && !widgetText.includes('status unknown'), widgetText);
+assert.equal(readMeta('legacy').remoteTerminalState, 'dead');
+assert.equal(readMeta('legacy').notified, true);
+assert.equal(connects('delta'), 0);
+assert.equal(connects('gamma'), 1);
+assert(!widgetText.includes('missing') && !widgetText.includes('legacy'), widgetText);
 `,
 	);
 }, 40_000);
