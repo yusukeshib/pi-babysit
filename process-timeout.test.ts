@@ -32,7 +32,7 @@ extension({ registerTool: t => tools.set(t.name, t), on: (n, h) => hooks.set(n, 
 const ctx = { hasUI: true, cwd: process.cwd(), sessionManager: { getSessionId: () => 'timeout-test', getSessionFile: () => undefined },
   ui: { setWidget() {}, theme: { fg: (_, s) => s, bg: (_, s) => s, bold: s => s } } };
 const calls = () => readFileSync(process.env.TIMEOUT_CALLS, 'utf8').trim().split('\\n').filter(Boolean).map(s => JSON.parse(s));
-const launches = () => calls().filter(args => args[0] === 'run');
+const launches = () => calls().filter(args => args[args[0] === '--dir' ? 2 : 0] === 'run');
 let sequence = 0;
 const run = (extras, context = ctx) => tools.get('babysit_run').execute('timeout-test', {
   description: 'Check execution deadline', name: 'deadline-' + sequence++, command: 'printf deadline-ok',

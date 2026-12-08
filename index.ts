@@ -196,10 +196,10 @@ export function subagentGuidance(
 		"your controller reads it from the event stream.",
 	].join(" ");
 }
-/** Remote status cadence per host (each query is an SSH round trip). */
+/** Minimum delay before re-dialing a registry connection that failed. */
 const POLL_MS = 2500;
-/** Background poller tick; local status is a few small file reads. */
-const LOCAL_POLL_MS = 250;
+/** Background poller tick; it reads registry snapshots pushed by `babysit events`. */
+const POLL_TICK_MS = 250;
 const KILL_CONFIRM_TIMEOUT_MS = 4_000;
 
 interface BsSession {
@@ -214,8 +214,6 @@ interface BsSession {
 	transportError?: string;
 	started_at?: string;
 	last_change?: string;
-	/** Local only: whether the babysit supervisor process still exists. */
-	supervisorAlive?: boolean;
 }
 
 // A worker whose PTY process is gone (alive:false) can still report state
@@ -252,20 +250,24 @@ function bs(
 		env?: Record<string, string | undefined>;
 		host?: string;
 		registryDir?: string;
-		/** Return complete stdout even for remote log reads (log mirroring). */
+		/** Return complete stdout even for log/screen reads (log mirroring). */
 		unboundedStdout?: boolean;
+		/** Bound for log/screen stdout; the newest bytes are kept. */
+		maxStdoutBytes?: number;
 	} = {},
-): Promise<{ stdout: string; stderr: string; code: number }> {
-	const sessionIndex = args.indexOf("-s");
-	const meta = sessionIndex >= 0 ? readMeta(args[sessionIndex + 1]) : null;
-	const host = opts.host ?? meta?.host;
-	if (host && host !== "local") {
+): Promise<{ stdout: string; stderr: string; code: number; truncated?: boolean }> {
+	if (args[0] !== "--version") {
+		// Every session lives in a registry (host, dir) and every operation names it
+		// explicitly: the same command line shape for this machine and SSH hosts.
+		const sessionIndex = args.indexOf("-s");
+		const meta = sessionIndex >= 0 ? readMeta(args[sessionIndex + 1]) : null;
+		const host = opts.host ?? meta?.host ?? LOCAL_HOST;
 		args = [...args];
 		// Legacy (pre-0.10.0) metadata used a host-side id in the default root.
 		if (meta?.remoteId) args[sessionIndex + 1] = meta.remoteId;
-		const dir = opts.registryDir ?? meta?.registryDir;
+		const dir = opts.registryDir ?? meta?.registryDir ?? (host === LOCAL_HOST ? ROOT : undefined);
 		if (dir) args.unshift("--dir", dir);
-		args.unshift("--host", host);
+		if (host !== LOCAL_HOST) args.unshift("--host", host);
 	}
 	return new Promise((resolve) => {
 		if (opts.signal?.aborted) {
@@ -304,11 +306,17 @@ function bs(
 			}
 		};
 		opts.signal?.addEventListener("abort", onAbort, { once: true });
-		const boundStdout = host && host !== "local" && !opts.unboundedStdout && (args.includes("log") || args.includes("screenshot"));
+		const stdoutBound = !opts.unboundedStdout && (args.includes("log") || args.includes("screenshot"))
+			? (opts.maxStdoutBytes ?? 32_000)
+			: undefined;
+		let truncated = false;
 		child.stdout?.on("data", (d) => {
 			stdout += d.toString();
-			// Drain output but bound remote log/screen memory even for a huge single line.
-			if (boundStdout && Buffer.byteLength(stdout) > 32_000) stdout = Buffer.from(stdout).subarray(-32_000).toString("utf8");
+			// Drain output but bound log/screen memory even for a huge single line.
+			if (stdoutBound !== undefined && Buffer.byteLength(stdout) > stdoutBound) {
+				stdout = Buffer.from(stdout).subarray(-stdoutBound).toString("utf8").replace(/^\uFFFD+/, "");
+				truncated = true;
+			}
 		});
 		child.stderr?.on("data", (d) => {
 			stderr += d.toString();
@@ -330,7 +338,7 @@ function bs(
 			settle({ stdout, stderr: stderr || "aborted", code: code ?? 130 });
 		});
 		child.on("close", (code) => {
-			settle({ stdout, stderr, code: code ?? 1 });
+			settle({ stdout, stderr, code: code ?? 1, ...(truncated ? { truncated } : {}) });
 		});
 	});
 }
@@ -342,7 +350,7 @@ function bs(
 // Every session shells out to `babysit`; without it the extension can do
 // nothing. We don't auto-install (that's the user's job) — we fail loudly with
 // install instructions the moment a tool or command is used.
-const MIN_BABYSIT_VERSION = [0, 15, 0] as const;
+const MIN_BABYSIT_VERSION = [0, 15, 1] as const;
 const MIN_BABYSIT_VERSION_TEXT = MIN_BABYSIT_VERSION.join(".");
 const INSTALL_STEPS =
 	`Install babysit ${MIN_BABYSIT_VERSION_TEXT} or newer, then retry:\n` +
@@ -396,109 +404,20 @@ async function requireBabysit(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// local registry: read babysit's on-disk session state directly
+// session registries: every host through `babysit events`
 // ---------------------------------------------------------------------------
 
-// Every `babysit` exec costs a process spawn, which is slow on hosts with
-// endpoint security (hundreds of ms each). Local status is therefore read from
-// babysit's documented layout `<root>/sessions/<id>/{meta.json,status.json,note}`
-// with the same rules as `babysit list --json`: unreadable meta skips the
-// session, a missing status means "starting", and an owner is alive while the
-// state is non-terminal and its supervisor pid exists. Remote hosts still go
-// through the CLI.
+// A session lives in a babysit registry identified by (host, state root).
+// This machine is the host "local" with the state root ROOT; an SSH host uses
+// remoteRegistryDir(ROOT). Status for every host is observed the same way: one
+// long-lived `babysit [--host H] --dir D events` connection per registry. The
+// background poller reads the pushed snapshot; explicit queries add a sync
+// barrier so they reflect the registry after the request. `babysit run -d`
+// returns only after the session is registered, and a launch syncs the
+// channel before its metadata is written, so a ready snapshot that lacks a
+// tracked id is authoritative.
+export const LOCAL_HOST = "local";
 
-export function pidAlive(pid: unknown): boolean {
-	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
-type LocalSessionRecord = BsSession & { lastChange: number };
-
-/** Read one babysit session directory; null when it is not (yet) a session. */
-export function readLocalSessionDir(dir: string, id: string): LocalSessionRecord | null {
-	let meta: { babysit_pid?: unknown; started_at?: unknown };
-	try {
-		meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
-	} catch {
-		return null;
-	}
-	if (!meta || typeof meta.babysit_pid !== "number") return null;
-	let status: { state?: unknown; exit_code?: unknown; last_change?: unknown } = {};
-	try {
-		status = JSON.parse(fs.readFileSync(path.join(dir, "status.json"), "utf8")) ?? {};
-	} catch {
-		// babysit treats a missing or torn status as "starting".
-	}
-	const state = typeof status.state === "string" ? status.state : "starting";
-	const supervisorAlive = pidAlive(meta.babysit_pid);
-	let note: string | null = null;
-	try {
-		note = fs.readFileSync(path.join(dir, "note"), "utf8").trim();
-	} catch {
-		// not flagged
-	}
-	const lastChange = typeof status.last_change === "string" ? Date.parse(status.last_change) : Number.NaN;
-	return {
-		...normalizeSession({
-			id,
-			state,
-			alive: (state === "starting" || state === "running") && supervisorAlive,
-			exit_code: typeof status.exit_code === "number" ? status.exit_code : null,
-			note,
-			...(typeof meta.started_at === "string" ? { started_at: meta.started_at } : {}),
-			...(typeof status.last_change === "string" ? { last_change: status.last_change } : {}),
-			supervisorAlive,
-		}),
-		lastChange: Number.isFinite(lastChange) ? lastChange : Date.now(),
-	};
-}
-
-/**
- * List the local registry. `skip` names terminal sessions whose state cannot
- * change any more (the poller's settled set), so they are not re-read.
- */
-export function readLocalRegistry(
-	root: string,
-	options: { ids?: readonly string[]; skip?: ReadonlySet<string> } = {},
-): { sessions: BsSession[]; error?: string } {
-	const dir = path.join(root, "sessions");
-	let names: string[];
-	if (options.ids) {
-		names = [...options.ids];
-	} else {
-		try {
-			names = fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-				return { sessions: [], error: `cannot read babysit registry ${dir}: ${error instanceof Error ? error.message : String(error)}` };
-			}
-			names = [];
-		}
-	}
-	const sessions: LocalSessionRecord[] = [];
-	for (const id of names) {
-		// Caller-supplied ids must never escape the sessions directory.
-		if (!id || id === "." || id === ".." || /[\\/]/.test(id)) continue;
-		if (options.skip?.has(id)) continue;
-		const session = readLocalSessionDir(path.join(dir, id), id);
-		if (!session) continue;
-		sessions.push(session);
-	}
-	sessions.sort((a, b) => b.lastChange - a.lastChange);
-	return { sessions: sessions.map(({ lastChange: _lastChange, ...session }) => session) };
-}
-
-// Remote registries are observed through one long-lived `babysit events`
-// connection per (host, state root). The background poller reads the pushed
-// snapshot; explicit queries add a sync barrier so they reflect the registry
-// after the request. `babysit run -d` (0.15.0+) returns only after the
-// session is registered, and a launch syncs the channel before its metadata
-// is written, so a ready snapshot that lacks a tracked id is authoritative.
 const registryChannels = new Map<string, RegistryChannel<BsSession>>();
 
 function closeRegistryChannels(): void {
@@ -506,23 +425,44 @@ function closeRegistryChannels(): void {
 	registryChannels.clear();
 }
 
+/** `babysit` arguments that stream one registry. */
+export function registryEventsArgs(host: string, dir: string): string[] {
+	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "--dir", dir, "events"];
+}
+
+/** How a host is named in messages. */
+export function hostLabel(host: string): string {
+	return host === LOCAL_HOST ? "this machine" : host;
+}
+
 /** Point at the most likely cause when an older babysit rejects the protocol. */
 export function remoteVersionHint(host: string, error: string): string {
 	return /unrecognized subcommand|unexpected argument/.test(error)
-		? `${error.trim()}\npi-babysit requires babysit ${MIN_BABYSIT_VERSION_TEXT} or newer on ${host}.`
+		? `${error.trim()}\npi-babysit requires babysit ${MIN_BABYSIT_VERSION_TEXT} or newer on ${hostLabel(host)}.`
 		: error;
 }
 
-/** State root on remote hosts for this pi session; babysit expands `~/` there. */
+/**
+ * State root on SSH hosts for this pi session; babysit expands `~/` there. It
+ * differs from ROOT's location so a pi-babysit GC running on that host never
+ * collects it as one of its own abandoned roots.
+ */
 export function remoteRegistryDir(root: string): string {
 	return `~/.pi-babysit-remote/${path.basename(root)}`;
 }
 
-async function remoteRegistry(host: string, dir: string, fresh = true): Promise<{ sessions: BsSession[]; error?: string }> {
+/** Registry of a tracked session; null for legacy metadata without one. */
+function registryOf(meta: Meta): { host: string; dir: string } | null {
+	if (meta.host && !meta.registryDir) return null;
+	return { host: meta.host ?? LOCAL_HOST, dir: meta.registryDir ?? ROOT };
+}
+
+async function registrySnapshot(host: string, dir: string, fresh = true): Promise<{ sessions: BsSession[]; error?: string }> {
 	const key = JSON.stringify([host, dir]);
 	let channel = registryChannels.get(key);
 	if (!channel || channel.closed) {
-		channel = new RegistryChannel(BABYSIT_BIN, ["--host", host, "--dir", dir, "events"], process.env);
+		const env: NodeJS.ProcessEnv = { ...process.env, BABYSIT_DIR: ROOT };
+		channel = new RegistryChannel(BABYSIT_BIN, registryEventsArgs(host, dir), env);
 		registryChannels.set(key, channel);
 	}
 	const pushed = fresh ? undefined : channel.snapshot();
@@ -532,89 +472,93 @@ async function remoteRegistry(host: string, dir: string, fresh = true): Promise<
 	return { sessions: result.sessions.map(normalizeSession) };
 }
 
-// Remote status needs a live SSH connection per host. The background poller
-// backs off hosts whose connection keeps failing so an unreachable host is not
-// re-dialed every POLL_MS forever. Explicit tool calls always try.
-export const REMOTE_BACKOFF_FREE_FAILURES = 2;
-export const REMOTE_BACKOFF_MAX_MS = 60_000;
-export function remoteBackoffDelayMs(failures: number): number {
-	if (failures <= REMOTE_BACKOFF_FREE_FAILURES) return 0;
-	return Math.min(POLL_MS * 2 ** (failures - REMOTE_BACKOFF_FREE_FAILURES), REMOTE_BACKOFF_MAX_MS);
+// The background poller backs off hosts whose registry connection keeps
+// failing so an unreachable host is not re-dialed every tick forever.
+// Explicit tool calls always try.
+export const REGISTRY_BACKOFF_FREE_FAILURES = 2;
+export const REGISTRY_BACKOFF_MAX_MS = 60_000;
+export function registryBackoffDelayMs(failures: number): number {
+	if (failures <= REGISTRY_BACKOFF_FREE_FAILURES) return 0;
+	return Math.min(POLL_MS * 2 ** (failures - REGISTRY_BACKOFF_FREE_FAILURES), REGISTRY_BACKOFF_MAX_MS);
 }
-const remoteHostBackoff = new Map<string, { failures: number; nextAt: number; error: string }>();
-const remoteBackoffUntil = (host: string): number | undefined => remoteHostBackoff.get(host)?.nextAt;
+const hostBackoff = new Map<string, { failures: number; nextAt: number; error: string }>();
+const hostBackoffUntil = (host: string): number | undefined => hostBackoff.get(host)?.nextAt;
 
-const unknownRemoteSession = (id: string, host: string, error: string): BsSession => ({
+/** Sessions report `host` only for SSH hosts; this machine is the default. */
+const hostField = (host: string): { host?: string } => (host === LOCAL_HOST ? {} : { host });
+
+const unknownSession = (id: string, host: string, error: string): BsSession => ({
 	id,
-	host,
+	...hostField(host),
 	state: "running",
 	transportError: error,
-	note: `status unknown on ${host}: ${error}`,
+	note: `status unknown on ${hostLabel(host)}: ${error}`,
 });
 
 /**
- * Persisted remote states that can never change again: an observed exit/kill,
- * or `dead` when the host's registry was listed successfully and no longer (or
- * never) contained the worker.
+ * Persisted states that can never change again: an observed exit/kill, or
+ * `dead` when the registry was listed successfully and no longer (or never)
+ * contained the worker.
  */
-export function isResolvedRemoteState(state: string | undefined): state is string {
+export function isResolvedState(state: string | undefined): state is string {
 	return state !== undefined && (isConfirmedTerminalState(state) || state === "dead");
 }
 
-export function missingRemoteNote(host: string, id: string): string {
-	return `remote worker ${id} is not in ${host}'s babysit registry (it never started, or its record was removed)`;
+export function missingSessionNote(host: string, id: string): string {
+	return `worker ${id} is not in the babysit registry on ${hostLabel(host)} (it never started, or its record was removed)`;
 }
 
 /**
- * Last persisted terminal state of a tracked remote session. Used when the host
- * cannot be queried: a finished session must not reappear as running/unknown.
+ * Last persisted terminal state of a tracked session. Used when its registry
+ * cannot be queried or no longer lists it: a finished session must not
+ * reappear as running/unknown.
  */
-export function persistedRemoteSession(
+export function persistedSession(
 	id: string,
 	host: string,
 	meta: Pick<Meta, "remoteTerminalState" | "remoteExitCode" | "remoteTiming" | "remoteTerminalNote">,
 ): BsSession | null {
 	const state = meta.remoteTerminalState;
-	if (!isResolvedRemoteState(state)) return null;
+	if (!isResolvedState(state)) return null;
 	return {
 		id,
-		host,
+		...hostField(host),
 		state,
 		alive: false,
 		exit_code: meta.remoteExitCode ?? null,
 		...meta.remoteTiming,
-		note: meta.remoteTerminalNote ?? (state === "dead" ? missingRemoteNote(host, id) : null),
+		note: meta.remoteTerminalNote ?? (state === "dead" ? missingSessionNote(host, id) : null),
 	};
 }
 
 /**
- * babysit enforces a process's absolute `--timeout` on the remote worker
- * itself, so once it (plus a grace period) has elapsed the worker has stopped
- * whether or not its host can still be reached.
+ * babysit enforces a process's absolute `--timeout` on the worker itself, so
+ * once it (plus a grace period) has elapsed the worker has stopped whether or
+ * not its registry can still be reached.
  */
-export const REMOTE_TIMEOUT_GRACE_MS = 60_000;
-export function remoteTimeoutElapsed(meta: Pick<Meta, "startedAt" | "timeoutMs">, now = Date.now()): boolean {
-	return meta.startedAt !== undefined && meta.timeoutMs !== undefined && now > meta.startedAt + meta.timeoutMs + REMOTE_TIMEOUT_GRACE_MS;
+export const TIMEOUT_GRACE_MS = 60_000;
+export function timeoutElapsed(meta: Pick<Meta, "startedAt" | "timeoutMs">, now = Date.now()): boolean {
+	return meta.startedAt !== undefined && meta.timeoutMs !== undefined && now > meta.startedAt + meta.timeoutMs + TIMEOUT_GRACE_MS;
 }
 
 export function unreachableTimeoutNote(host: string, timeoutMs: number, error: string): string {
-	const reason = error.trim().split("\n").find((line) => line.trim()) ?? "SSH failed";
-	return `${host} is unreachable (${reason.trim().slice(0, 200)}), but the worker's ${fmtDuration(timeoutMs)} timeout has elapsed, so it has stopped; exit status and output are unavailable`;
+	const reason = error.trim().split("\n").find((line) => line.trim()) ?? "connection failed";
+	return `the babysit registry on ${hostLabel(host)} is unreachable (${reason.trim().slice(0, 200)}), but the worker's ${fmtDuration(timeoutMs)} timeout has elapsed, so it has stopped; exit status and output are unavailable`;
 }
 
 /**
- * A tracked remote session whose host cannot be queried resolves as `dead`
- * once its timeout guarantees the worker stopped; otherwise it would stay
+ * A tracked session whose registry cannot be queried resolves as `dead` once
+ * its timeout guarantees the worker stopped; otherwise it would stay
  * "running · status unknown" (and be polled) forever.
  */
 function unreachableTimedOutSession(id: string, host: string, meta: Meta, error: string): BsSession | null {
-	if (meta.remoteTerminalState !== undefined || !remoteTimeoutElapsed(meta)) return null;
+	if (meta.remoteTerminalState !== undefined || !timeoutElapsed(meta)) return null;
 	const note = unreachableTimeoutNote(host, meta.timeoutMs!, error);
 	const current = readMeta(id);
 	if (current) writeMeta(id, { ...current, remoteTerminalState: "dead", remoteExitCode: undefined, remoteTerminalNote: note });
 	meta.remoteTerminalState = "dead";
 	meta.remoteTerminalNote = note;
-	return { id, host, state: "dead", alive: false, exit_code: null, note };
+	return { id, ...hostField(host), state: "dead", alive: false, exit_code: null, note };
 }
 
 /** Remote metadata written before pi-babysit 0.10.0 used a per-host id mapping. */
@@ -622,109 +566,113 @@ export function legacyRemoteNote(host: string, remoteId: string): string {
 	return `created by pi-babysit before 0.10.0 and no longer tracked; it may still be running. Inspect it with: babysit --host ${shq(host)} status -s ${shq(remoteId)}`;
 }
 
+const sessionRecency = (session: BsSession): number => {
+	const changed = Date.parse(session.last_change ?? "");
+	return Number.isFinite(changed) ? changed : Number.POSITIVE_INFINITY;
+};
+
 /**
- * List local sessions plus tracked remote sessions. With `poll: true` (the
- * background poller), settled sessions are skipped, hosts with only settled
- * sessions are not contacted, and failing hosts are retried with backoff.
- * `ids` limits which tracked remote sessions (and therefore hosts) are queried;
- * `localIds` limits which local sessions are read; `local: false` skips the
- * local registry.
+ * Status of tracked sessions on every host, newest change first. With
+ * `poll: true` (the background poller), settled sessions are skipped,
+ * registries with only settled sessions are not contacted, pushed snapshots
+ * are read without a round trip, and failing hosts are retried with backoff.
+ * `ids` limits which tracked sessions (and therefore registries) are queried.
  */
 async function listSessions(
-	options: { poll?: boolean; ids?: readonly string[]; localIds?: readonly string[]; local?: boolean } = {},
-): Promise<{ sessions: BsSession[]; error?: string }> {
-	const local: { sessions: BsSession[]; error?: string } =
-		options.local === false
-			? { sessions: [] }
-			: readLocalRegistry(ROOT, { ids: options.localIds, skip: options.poll ? settledSessionIds : undefined });
-	const known = remoteMetadata().filter(
+	options: { poll?: boolean; ids?: readonly string[] } = {},
+): Promise<{ sessions: BsSession[] }> {
+	const sessions: BsSession[] = [];
+	const known = trackedMetadata().filter(
 		({ id }) => (!options.poll || !settledSessionIds.has(id)) && (!options.ids || options.ids.includes(id)),
-	).filter(({ id, meta }) => {
-		if (meta.registryDir) return true;
+	).flatMap(({ id, meta }) => {
+		const registry = registryOf(meta);
+		if (registry) return [{ id, meta, ...registry }];
 		// Legacy metadata is resolved once, locally, without contacting the host.
-		if (!isResolvedRemoteState(meta.remoteTerminalState)) {
+		if (!isResolvedState(meta.remoteTerminalState)) {
 			const note = legacyRemoteNote(meta.host!, meta.remoteId ?? id);
 			const current = readMeta(id);
 			if (current) writeMeta(id, { ...current, remoteTerminalState: "dead", remoteExitCode: undefined, remoteTerminalNote: note });
 			meta.remoteTerminalState = "dead";
 			meta.remoteTerminalNote = note;
 		}
-		local.sessions.push(persistedRemoteSession(id, meta.host!, meta)!);
-		return false;
+		sessions.push(persistedSession(id, meta.host!, meta)!);
+		return [];
 	});
-	await Promise.all([...new Set(known.map(({ meta }) => meta.host!))].map(async (host) => {
-		const tracked = known.filter((entry) => entry.meta.host === host);
-		const backoff = remoteHostBackoff.get(host);
+	await Promise.all([...new Set(known.map(({ host }) => host))].map(async (host) => {
+		const tracked = known.filter((entry) => entry.host === host);
+		const backoff = hostBackoff.get(host);
 		if (options.poll && backoff && Date.now() < backoff.nextAt) {
 			const retry = Math.ceil((backoff.nextAt - Date.now()) / 1000);
 			for (const { id, meta } of tracked) {
-				local.sessions.push(
-					persistedRemoteSession(id, host, meta) ??
+				sessions.push(
+					persistedSession(id, host, meta) ??
 						unreachableTimedOutSession(id, host, meta, backoff.error) ??
-						unknownRemoteSession(id, host, `${backoff.error} (retrying in ${retry}s)`),
+						unknownSession(id, host, `${backoff.error} (retrying in ${retry}s)`),
 				);
 			}
 			return;
 		}
-		const dirs = [...new Set(tracked.map(({ meta }) => meta.registryDir!))];
-		const registries = new Map(await Promise.all(dirs.map(async (dir) => [dir, await remoteRegistry(host, dir, !options.poll)] as const)));
-		for (const { id, meta } of tracked) {
-			const remote = registries.get(meta.registryDir!)!;
-			if (remote.error) {
+		const dirs = [...new Set(tracked.map(({ dir }) => dir))];
+		const registries = new Map(await Promise.all(dirs.map(async (dir) => [dir, await registrySnapshot(host, dir, !options.poll)] as const)));
+		for (const { id, meta, dir } of tracked) {
+			const registry = registries.get(dir)!;
+			if (registry.error) {
 				// Transport failure: status is unknown, never a fabricated exit. A
 				// terminal state persisted earlier stays final, though.
-				local.sessions.push(
-					persistedRemoteSession(id, host, meta) ??
-						unreachableTimedOutSession(id, host, meta, remote.error) ??
-						unknownRemoteSession(id, host, remote.error),
+				sessions.push(
+					persistedSession(id, host, meta) ??
+						unreachableTimedOutSession(id, host, meta, registry.error) ??
+						unknownSession(id, host, registry.error),
 				);
 				continue;
 			}
-			const found = remote.sessions.find((session) => session.id === id);
+			const found = registry.sessions.find((session) => session.id === (meta.remoteId ?? id));
 			if (found) {
-				local.sessions.push({ ...found, id, host });
+				sessions.push({ ...found, id, ...hostField(host) });
 				const terminalState = isConfirmedTerminalState(found.state) ? found.state : undefined;
 				const exitCode = terminalState ? (found.exit_code ?? undefined) : undefined;
 				const remoteTiming = terminalState ? { started_at: found.started_at, last_change: found.last_change } : undefined;
 				if (meta.remoteTerminalState !== terminalState || meta.remoteExitCode !== exitCode || meta.remoteTerminalNote !== undefined ||
 					meta.remoteTiming?.started_at !== remoteTiming?.started_at || meta.remoteTiming?.last_change !== remoteTiming?.last_change) {
-					// An observed state supersedes one inferred while the host was unreachable.
-					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: terminalState, remoteExitCode: exitCode, remoteTiming, remoteTerminalNote: undefined });
+					// An observed state supersedes one inferred while the registry was unreachable.
+					const current = readMeta(id);
+					if (current) writeMeta(id, { ...current, remoteTerminalState: terminalState, remoteExitCode: exitCode, remoteTiming, remoteTerminalNote: undefined });
 				}
 			} else {
-				// The host answered and the worker is not registered: its record was
-				// removed on the host. Resolve it as dead so it can be notified,
-				// killed, and collected instead of staying "running" forever.
+				// The registry answered and the worker is not registered: its record
+				// was removed. Resolve it as dead so it can be notified, killed, and
+				// collected instead of staying "running" forever.
 				if (meta.remoteTerminalState === undefined || meta.remoteTerminalNote !== undefined) {
-					writeMeta(id, { ...readMeta(id)!, remoteTerminalState: meta.remoteTerminalState ?? "dead", remoteExitCode: meta.remoteTerminalState ? meta.remoteExitCode : undefined, remoteTerminalNote: undefined });
+					const current = readMeta(id);
+					if (current) writeMeta(id, { ...current, remoteTerminalState: meta.remoteTerminalState ?? "dead", remoteExitCode: meta.remoteTerminalState ? meta.remoteExitCode : undefined, remoteTerminalNote: undefined });
 					meta.remoteTerminalState ??= "dead";
 					meta.remoteTerminalNote = undefined;
 				}
-				local.sessions.push({
-					...persistedRemoteSession(id, host, meta)!,
-					note: missingRemoteNote(host, id),
+				sessions.push({
+					...persistedSession(id, host, meta)!,
+					note: missingSessionNote(host, id),
 				});
 			}
 		}
 		const error = [...registries.values()].find((registry) => registry.error)?.error;
 		if (!error) {
-			remoteHostBackoff.delete(host);
+			hostBackoff.delete(host);
 		} else if (options.poll) {
 			const failures = (backoff?.failures ?? 0) + 1;
-			remoteHostBackoff.set(host, {
+			hostBackoff.set(host, {
 				failures,
 				// A lost connection is re-dialed at most once per POLL_MS even
-				// though local ticks are faster.
-				nextAt: Date.now() + Math.max(POLL_MS, remoteBackoffDelayMs(failures)),
+				// though poller ticks are faster.
+				nextAt: Date.now() + Math.max(POLL_MS, registryBackoffDelayMs(failures)),
 				error,
 			});
 		}
 	}));
-	return local;
+	return { sessions: sessions.sort((a, b) => sessionRecency(b) - sessionRecency(a)) };
 }
 
 /**
- * When every reason to keep polling is a remote session on a backed-off host,
+ * When every reason to keep polling is a session on a backed-off host,
  * return the earliest retry time so the poller can sleep until then (0 = poll
  * normally).
  */
@@ -737,7 +685,7 @@ export function pollDeferredUntil(
 	let earliest = Infinity;
 	for (const session of sessions) {
 		if (!shouldKeepPolling([session], metaFor)) continue;
-		const until = session.host && session.transportError ? backoffUntil(session.host) : undefined;
+		const until = session.transportError ? backoffUntil(session.host ?? LOCAL_HOST) : undefined;
 		if (until === undefined || until <= now) return 0;
 		earliest = Math.min(earliest, until);
 	}
@@ -751,13 +699,10 @@ async function lookupStatus(
 	// including `alive` and `note`. Using it directly avoids the old
 	// status-then-list pair (two CLI subprocesses for every status lookup).
 	try {
-		// Only contact the registry that owns this session: a local lookup must not
-		// SSH to every remote host, and a remote one needs no local list.
-		const remote = Boolean(readMeta(id)?.host);
-		const listed = await listSessions({ ids: [id], localIds: [id], local: !remote });
+		// Only the registry that owns this session is contacted.
+		const listed = await listSessions({ ids: [id] });
 		const session = listed.sessions.find((session) => session.id === id) ?? null;
-		if (session?.transportError) return { session: null, error: `${session.host}: ${session.transportError}` };
-		if (listed.error && !readMeta(id)?.host) return { session: null, error: listed.error };
+		if (session?.transportError) return { session: null, error: `${hostLabel(session.host ?? LOCAL_HOST)}: ${session.transportError}` };
 		return { session };
 	} catch (error) {
 		return { session: null, error: error instanceof Error ? error.message : String(error) };
@@ -818,11 +763,22 @@ async function terminateRunningSessions(): Promise<void> {
 	let listed: Awaited<ReturnType<typeof listSessions>>;
 	try {
 		listed = await listSessions();
+		// Commands launched here inherit BABYSIT_DIR=ROOT, so work they start with
+		// `babysit run -d` lands in this Pi session's local registry without pi
+		// metadata. Terminate it too. SSH hosts get no inherited root, and
+		// sessions this extension did not start are never touched there.
+		const tracked = new Set(listed.sessions.map((session) => session.id));
+		const local = await registrySnapshot(LOCAL_HOST, ROOT);
+		if (local.error) console.error(`Babysit shutdown cleanup unknown on ${hostLabel(LOCAL_HOST)}: ${local.error}`);
+		for (const session of local.sessions) {
+			if (session.state !== "running" || tracked.has(session.id)) continue;
+			const result = await bs(["kill", "-s", session.id, "--json"]);
+			if (result.code !== 0) console.error(`Cleanup failed for untracked ${session.id}: ${result.stderr.trim()}`);
+		}
 	} catch (error) {
 		console.error(`Babysit shutdown cleanup unknown: ${error instanceof Error ? error.message : String(error)}`);
 		return;
 	}
-	if (listed.error) console.error(`Local babysit shutdown cleanup unknown: ${listed.error}`);
 
 	// A namespace may contain many independent commands and agents. Terminate
 	// them concurrently so quitting Pi does not wait for serial kill timeouts.
@@ -831,14 +787,16 @@ async function terminateRunningSessions(): Promise<void> {
 		listed.sessions
 			.filter((session) => session.state === "running")
 			.map(async (session) => {
+				if (session.transportError) {
+					console.error(`Babysit shutdown cleanup unknown for ${session.id}: ${session.transportError}`);
+					return;
+				}
 				const result = await bs(["kill", "-s", session.id, "--json"]);
-				if (session.host) {
-					const terminal = await awaitConfirmedTermination(session.id);
-					if (!terminal || !isConfirmedTerminalState(terminal.state)) {
-						console.error(`Remote cleanup unverified for ${session.id} on ${session.host}: ${result.stderr || "terminal state unavailable"}`);
-						return;
-					}
-				} else if (result.code !== 0 || validateKillResponse(result.stdout)) return;
+				const terminal = await awaitConfirmedTermination(session.id);
+				if (!terminal || !isConfirmedTerminalState(terminal.state)) {
+					console.error(`Cleanup unverified for ${session.id} on ${hostLabel(session.host ?? LOCAL_HOST)}: ${result.stderr || "terminal state unavailable"}`);
+					return;
+				}
 				// A later resume of this Pi session must not turn intentional shutdown
 				// cleanup into a process-completion notification.
 				suppressNotify(session.id, "kill");
@@ -861,16 +819,21 @@ export interface SubagentBudget {
 }
 
 interface Meta {
+	/** SSH destination; absent for this machine. */
 	host?: string;
+	/** Legacy (pre-0.10.0) host-side id. */
 	remoteId?: string;
+	/** babysit state root of the registry; absent means ROOT (this machine). */
 	registryDir?: string;
-	/** Final remote state: observed `exited`/`killed`, or `dead` when the host no longer lists the worker. */
+	// The `remote*` names predate local sessions using them; they apply to every
+	// host and keep the stored format (and gc.mjs) compatible.
+	/** Final state: observed `exited`/`killed`, or `dead` when the registry no longer lists the worker. */
 	remoteTerminalState?: string;
 	remoteExitCode?: number;
 	remoteTiming?: Pick<BsSession, "started_at" | "last_change">;
-	/** Why a remote session was resolved without an observed exit (shown as its note). */
+	/** Why a session was resolved without an observed exit (shown as its note). */
 	remoteTerminalNote?: string;
-	/** Remote process absolute timeout; absent when unbounded or written by older versions. */
+	/** Process absolute timeout; absent when unbounded or written by older versions. */
 	timeoutMs?: number;
 	kind: "process" | "subagent";
 	/** Human-facing purpose. Optional only for metadata written by older versions. */
@@ -925,19 +888,21 @@ const metaDir = () => path.join(ROOT, "meta");
 export function sessionPreview(meta: Pick<Meta, "description" | "kind" | "task" | "command"> | undefined): string {
 	return meta?.description?.trim() || (meta?.kind === "subagent" ? meta.task : meta?.command) || "";
 }
-const localLogPath = (id: string) => path.join(ROOT, "sessions", id, "output.log");
-const logPath = (id: string) => {
-	const meta = readMeta(id);
-	return meta?.host ? sessionCliCommand(id, "log") : localLogPath(id);
-};
+/**
+ * Raw Pi RPC event stream of a subagent. Subagents run only on this machine
+ * (they need the local pi and temp files), and their structured events are
+ * parsed incrementally from this file.
+ */
+const subagentLogFile = (id: string) => path.join(ROOT, "sessions", id, "output.log");
+/** How to read a session's output: the babysit command for processes on every host. */
+const logPath = (id: string) => (readMeta(id)?.kind === "subagent" ? subagentLogFile(id) : sessionCliCommand(id, "log"));
 
-// Which sessions are remote is fixed when their metadata is created, and every
-// writeMeta creates + renames a file in the meta directory, which changes the
-// directory's mtime. Rescan the directory only when it changed; the metadata
-// itself is still read through the stat-validated readMeta cache.
-let remoteIndex: { dir: string; stat: FileIdentity; ids: string[] } | undefined;
+// Every writeMeta creates + renames a file in the meta directory, which
+// changes the directory's mtime. Rescan the directory only when it changed;
+// the metadata itself is still read through the stat-validated readMeta cache.
+let metaIndex: { dir: string; stat: FileIdentity; ids: string[] } | undefined;
 
-function remoteMetadata(): Array<{ id: string; meta: Meta }> {
+function trackedMetadata(): Array<{ id: string; meta: Meta }> {
 	const dir = metaDir();
 	let stat: fs.Stats;
 	try {
@@ -945,25 +910,19 @@ function remoteMetadata(): Array<{ id: string; meta: Meta }> {
 	} catch {
 		return [];
 	}
-	if (!remoteIndex || remoteIndex.dir !== dir || !sameFile(remoteIndex.stat, stat)) {
+	if (!metaIndex || metaIndex.dir !== dir || !sameFile(metaIndex.stat, stat)) {
 		let files: string[];
 		try {
 			files = fs.readdirSync(dir);
 		} catch {
 			return [];
 		}
-		const ids = files
-			.filter((file) => file.endsWith(".json"))
-			.map((file) => file.slice(0, -5))
-			.filter((id) => {
-				const meta = readMeta(id);
-				return Boolean(meta?.host && (meta.remoteId || meta.registryDir));
-			});
-		remoteIndex = { dir, stat: { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino }, ids };
+		const ids = files.filter((file) => file.endsWith(".json")).map((file) => file.slice(0, -5));
+		metaIndex = { dir, stat: { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino }, ids };
 	}
-	return remoteIndex.ids.flatMap((id) => {
+	return metaIndex.ids.flatMap((id) => {
 		const meta = readMeta(id);
-		return meta?.host && (meta.remoteId || meta.registryDir) ? [{ id, meta }] : [];
+		return meta ? [{ id, meta }] : [];
 	});
 }
 
@@ -1362,7 +1321,7 @@ async function rpcResponse(
 			try {
 				// Long-lived follow-up workers can have very large historical logs. Read
 				// only the response window rather than synchronously loading all history.
-				const window = readLogWindowFrom(logPath(id), since);
+				const window = readLogWindowFrom(subagentLogFile(id), since);
 				structuredError = parseEvents(window.bytes.toString("utf8")).errorMsg ?? "";
 			} catch {
 				/* full log path below remains the diagnostic source */
@@ -1384,7 +1343,7 @@ async function rpcResponse(
 		};
 	}
 	try {
-		const window = readLogWindowFrom(logPath(id), since);
+		const window = readLogWindowFrom(subagentLogFile(id), since);
 		return parseRpcResponseBytes(window.bytes, window.offset, command);
 	} catch (error) {
 		return { ok: false, error: `could not read ${command} response: ${String(error)}` };
@@ -1465,13 +1424,7 @@ export function clipMultiWaitResult(
 	return clip(value, Math.min(maxBytes, ANSWER_MAX_BYTES));
 }
 
-interface SearchLogCacheEntry {
-	size: number;
-	mtimeMs: number;
-	text: string;
-}
-const searchLogCache = new Map<string, SearchLogCacheEntry>();
-
+/** Lines of `babysit log --grep` matching `pattern` (a Rust regex), newest last. */
 async function searchLog(
 	id: string,
 	pattern: string,
@@ -1479,220 +1432,38 @@ async function searchLog(
 	signal?: AbortSignal,
 	maxBytes = TAIL_MAX_BYTES,
 ): Promise<{ text: string; error?: string }> {
-	if (readMeta(id)?.host) {
-		const result = await bs(["log", "-s", id, "--grep", pattern, "--tail", String(maxLines)], { signal });
-		return result.code === 0 ? { text: clip(result.stdout.trimEnd(), maxBytes) } : { text: "", error: result.stderr || result.stdout || "Remote log search failed" };
-	}
-	const file = logPath(id);
-	if (!fs.existsSync(file)) return { text: "", error: `Log file is missing: ${file}` };
+	const result = await bs(["log", "-s", id, "--grep", pattern, "--tail", String(maxLines)], { signal });
 	if (signal?.aborted) return { text: "", error: "Log search was interrupted." };
-	const stat = fs.statSync(file);
-	const cacheKey = `${file}\u0000${pattern}\u0000${maxLines}\u0000${maxBytes}`;
-	const cached = searchLogCache.get(cacheKey);
-	if (cached?.size === stat.size && cached.mtimeMs === stat.mtimeMs) return { text: cached.text };
-
-	// Run regex evaluation out of process so catastrophic backtracking or a huge
-	// no-newline log cannot freeze or exhaust pi's main Node process. The helper
-	// clips each retained line; this parent also enforces a hard wall-clock limit.
-	return new Promise((resolve) => {
-		const helper = path.join(EXT_DIR, "search-log.mjs");
-		const nodeOptions = [process.env.NODE_OPTIONS, "--max-old-space-size=32"]
-			.filter(Boolean)
-			.join(" ");
-		const child = spawn(process.execPath, [helper, file, pattern, String(maxLines)], {
-			env: { ...process.env, NODE_OPTIONS: nodeOptions },
-		});
-		let stdout = "";
-		let stderr = "";
-		let finished = false;
-		let timedOut = false;
-		const finish = (result: { text: string; error?: string }) => {
-			if (finished) return;
-			finished = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
-			resolve(result);
-		};
-		const onAbort = () => {
-			child.kill("SIGTERM");
-			finish({ text: "", error: "Log search was interrupted." });
-		};
-		const timer = setTimeout(() => {
-			timedOut = true;
-			child.kill("SIGTERM");
-		}, 3_000);
-		signal?.addEventListener("abort", onAbort, { once: true });
-		child.stdout?.on("data", (data) => {
-			stdout += data.toString();
-		});
-		child.stderr?.on("data", (data) => {
-			stderr = clip(stderr + data.toString());
-		});
-		child.on("error", (error) => {
-			finish({ text: "", error: `Could not start log search: ${String(error)}` });
-		});
-		child.on("close", (code) => {
-			if (timedOut) {
-				finish({ text: "", error: "Log search timed out after 3s; narrow the pattern or log." });
-			} else if (code !== 0) {
-				finish({ text: "", error: stderr.trim() || `Log search failed (exit ${code ?? "?"}).` });
-			} else {
-				const text = clip(stdout.trimEnd(), maxBytes);
-				searchLogCache.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, text });
-				while (searchLogCache.size > 64) searchLogCache.delete(searchLogCache.keys().next().value as string);
-				finish({ text });
-			}
-		});
-	});
+	return result.code === 0
+		? { text: clip(result.stdout.trimEnd(), maxBytes) }
+		: { text: "", error: (result.stderr || result.stdout).trim() || `Log search failed (exit ${result.code}).` };
 }
 
-/**
- * Text view of a raw PTY log, matching `babysit log` (strip-ansi-escapes on a
- * VT parser): printable characters (including DEL) and line feeds survive;
- * other C0/C1 controls, escape/CSI sequences, and OSC/DCS/SOS/PM/APC strings are removed.
- * Invalid UTF-8 becomes U+FFFD.
- */
-export function stripTerminalOutput(bytes: Uint8Array): string {
-	const text = new TextDecoder("utf-8").decode(bytes);
-	let out = "";
-	let state: "ground" | "escape" | "intermediate" | "csi" | "osc" | "string" = "ground";
-	for (const ch of text) {
-		const c = ch.codePointAt(0)!;
-		if (c === 0x18 || c === 0x1a) {
-			state = "ground";
-			continue;
-		}
-		if (c === 0x1b) {
-			state = "escape";
-			continue;
-		}
-		switch (state) {
-			case "ground":
-				// DEL is printed by the VT parser; C1 controls are executed (dropped).
-				if (c === 0x0a || (c >= 0x20 && !(c >= 0x80 && c <= 0x9f))) out += ch;
-				break;
-			case "escape":
-			case "intermediate":
-				if (c < 0x20) {
-					if (c === 0x0a) out += ch;
-				} else if (c <= 0x2f) {
-					state = "intermediate";
-				} else if (c === 0x7f) {
-					// ignored
-				} else if (state === "escape" && c === 0x5b) {
-					state = "csi";
-				} else if (state === "escape" && c === 0x5d) {
-					state = "osc";
-				} else if (state === "escape" && (c === 0x50 || c === 0x58 || c === 0x5e || c === 0x5f)) {
-					state = "string";
-				} else {
-					state = "ground";
-				}
-				break;
-			case "csi":
-				if (c < 0x20) {
-					if (c === 0x0a) out += ch;
-				} else if (c >= 0x40 && c <= 0x7e) {
-					state = "ground";
-				}
-				break;
-			case "osc":
-				if (c === 0x07) state = "ground";
-				break;
-			case "string":
-				break;
-		}
-	}
-	return out;
-}
-
-/** Last `n` lines, matching babysit's `--tail` (a trailing newline is kept). */
-export function lastLines(text: string, n: number): string {
-	if (n <= 0) return "";
-	const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
-	let start = trimmed.length;
-	for (let seen = 0; seen < n; seen++) {
-		const index = trimmed.lastIndexOf("\n", start - 1);
-		if (index < 0) return text;
-		start = index;
-	}
-	return text.slice(start + 1);
-}
-
-/** Tail reads never parse more than this many trailing bytes of a local log. */
-const LOCAL_TAIL_WINDOW_BYTES = 1_048_576;
-
-/**
- * `babysit log [-s id] [--tail n]` without a CLI spawn for local sessions.
- * Remote sessions still go through `babysit --host`.
- */
-async function readSessionLog(
+/** `babysit log [-s id] [--tail n]`: ANSI-stripped output of a session on any host. */
+function readSessionLog(
 	id: string,
 	tail?: number,
 	signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string; code: number }> {
-	if (readMeta(id)?.host) {
-		return bs(["log", "-s", id, ...(tail != null ? ["--tail", String(tail)] : [])], { signal });
-	}
-	const file = localLogPath(id);
-	let bytes: Buffer;
-	try {
-		if (tail == null) {
-			bytes = fs.readFileSync(file);
-		} else {
-			const size = fs.statSync(file).size;
-			const length = Math.min(size, LOCAL_TAIL_WINDOW_BYTES);
-			bytes = readLogBytesFrom(file, size - length);
-			if (length < size) {
-				// The window may start mid-line or mid-sequence: drop that first line.
-				const newline = bytes.indexOf(0x0a);
-				bytes = newline >= 0 ? bytes.subarray(newline + 1) : Buffer.alloc(0);
-			}
-		}
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			return { stdout: "", stderr: `cannot read ${file}: ${String(error)}`, code: 1 };
-		}
-		if (!fs.existsSync(path.dirname(file)) && !localStatusOf(id)) {
-			return { stdout: "", stderr: `babysit: no such session: ${id}`, code: 1 };
-		}
-		bytes = Buffer.alloc(0);
-	}
-	const text = stripTerminalOutput(bytes);
-	return { stdout: tail == null ? text : lastLines(text, tail), stderr: "", code: 0 };
+	maxStdoutBytes?: number,
+): Promise<{ stdout: string; stderr: string; code: number; truncated?: boolean }> {
+	return bs(["log", "-s", id, ...(tail != null ? ["--tail", String(tail)] : [])], { signal, maxStdoutBytes });
 }
 
 export function shouldInlineCompleteOutput(outputBytes: number, maxBytes: number): boolean {
 	return maxBytes > 0 && outputBytes <= maxBytes;
 }
 
+/** The complete output when it fits the inline limit; otherwise where to read it. */
 async function inlineOutput(
 	id: string,
-	status: BsSession,
+	_status: BsSession,
 	maxBytes = INLINE_OUTPUT_MAX_BYTES,
 ): Promise<string> {
-	if (readMeta(id)?.host) {
-		const result = await bs(["log", "-s", id, "--tail", "200"]);
-		if (result.code !== 0) return `\nRemote output unavailable: ${clip(result.stderr || result.stdout, maxBytes)}`;
-		const output = clip(result.stdout.trimEnd(), maxBytes);
-		return output ? `\n\nRemote output (200 lines max):\n${output}` : "";
-	}
-	let bytes = status.output_bytes;
-	if (bytes == null) {
-		try {
-			bytes = fs.statSync(logPath(id)).size;
-		} catch {
-			bytes = Number.POSITIVE_INFINITY;
-		}
-	}
-	if (!shouldInlineCompleteOutput(bytes, maxBytes)) {
-		const size = Number.isFinite(bytes) ? `${bytes} bytes` : "size unavailable";
-		return `\nOutput omitted (${size}; inline limit ${maxBytes}).`;
-	}
-	const result = await readSessionLog(id);
+	if (maxBytes <= 0) return "\nOutput omitted (inline limit 0).";
+	const result = await readSessionLog(id, undefined, undefined, maxBytes + 1);
 	if (result.code !== 0) return `\nOutput unavailable: ${clip(result.stderr || result.stdout, maxBytes)}`;
 	const output = result.stdout.trimEnd();
-	if (Buffer.byteLength(output) > maxBytes) {
+	if (result.truncated || !shouldInlineCompleteOutput(Buffer.byteLength(output), maxBytes)) {
 		return `\nOutput omitted (exceeds inline limit ${maxBytes} bytes).`;
 	}
 	return output ? `\n\nOutput:\n${output}` : "";
@@ -2433,7 +2204,7 @@ export function pruneTerminalSessionCache<T>(
 /** Parse only bytes appended since the previous observation of this task. */
 function taskProgressOf(id: string): { progress: Progress; offset: number } {
 	const base = readMeta(id)?.promptOffset ?? 0;
-	const file = logPath(id);
+	const file = subagentLogFile(id);
 	const size = fs.statSync(file).size;
 	let cached = taskProgressCache.get(id);
 	if (!cached || cached.base !== base || size < cached.offset) {
@@ -2489,14 +2260,24 @@ function taskProgressOf(id: string): { progress: Progress; offset: number } {
 // Friendly name → unique babysit session id (babysit ids allow [\w.-]).
 const reservedSessionIds = new Set<string>();
 
-async function reserveUniqueSessionId(name: string): Promise<string> {
-	const base = name.replace(/[^\w.-]+/g, "-").replace(/^[.-]+|-+$/g, "").slice(0, 52) || "proc";
-	// Remote ids come from local metadata; querying remote hosts adds nothing here.
-	const taken = new Set((await listSessions({ ids: [] })).sessions.map((s) => s.id));
-	for (const { id } of remoteMetadata()) taken.add(id);
+/**
+ * Reserve the id a new session gets on its host. Ids are pi's own (tracked
+ * metadata plus in-flight launches), identical on every host; an unnamed
+ * session gets a short random id like babysit's. babysit still rejects a
+ * duplicate atomically.
+ */
+async function reserveUniqueSessionId(name?: string): Promise<string> {
+	const taken = new Set(trackedMetadata().map(({ id }) => id));
 	for (const id of reservedSessionIds) taken.add(id);
-	let id = base;
-	for (let i = 2; taken.has(id); i++) id = `${base}-${i}`;
+	let id: string;
+	if (name === undefined) {
+		do id = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
+		while (taken.has(id));
+	} else {
+		const base = name.replace(/[^\w.-]+/g, "-").replace(/^[.-]+|-+$/g, "").slice(0, 52) || "proc";
+		id = base;
+		for (let i = 2; taken.has(id); i++) id = `${base}-${i}`;
+	}
 	reservedSessionIds.add(id);
 	return id;
 }
@@ -2557,90 +2338,94 @@ export function validateProcessHost(host?: string): void {
 
 async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: string }> {
 	validateProcessHost(opts.host);
-	const remote = !!opts.host && opts.host !== "local";
 	const bsArgs = ["run", "-d", "--json", "--size", "120x40"];
 	if (!opts.pty) bsArgs.push("--no-tty");
 	if (opts.timeout !== "none") bsArgs.push("--timeout", opts.timeout);
 	if (opts.idleTimeout && opts.idleTimeout !== "none")
 		bsArgs.push("--idle-timeout", opts.idleTimeout);
-	const reservedId = remote ? await reserveUniqueSessionId(opts.name ?? "remote-proc") : opts.name ? await reserveUniqueSessionId(opts.name) : undefined;
-	const registryDir = remote ? remoteRegistryDir(ROOT) : undefined;
-	if (reservedId) bsArgs.push("--id", reservedId);
-	if (remote) {
-		if (opts.cwd !== undefined) bsArgs.push("--cwd", opts.cwd);
-		for (const [name, value] of Object.entries(opts.env ?? {})) {
-			if (value !== undefined && name !== "PI_SESSION_FILE" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-				bsArgs.push("--env", `${name}=${value}`);
-			}
-		}
-	}
+	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
+	const remote = host !== LOCAL_HOST;
+	const reservedId = await reserveUniqueSessionId(opts.name);
+	const registryDir = remote ? remoteRegistryDir(ROOT) : ROOT;
+	bsArgs.push("--id", reservedId);
+	if (opts.cwd !== undefined) bsArgs.push("--cwd", opts.cwd);
+	pushEnvArgs(bsArgs, opts.env, remote);
+	// The shell is a fact of the host: Pi's $SHELL here, POSIX sh elsewhere.
 	bsArgs.push("--", remote ? "sh" : SHELL, "-c", opts.command);
-
-	let r: Awaited<ReturnType<typeof bs>>;
 	try {
-		r = await bs(bsArgs, { cwd: remote ? undefined : opts.cwd, env: remote ? undefined : opts.env, host: opts.host, registryDir });
-	} catch (error) {
-		if (remote && reservedId) reservedSessionIds.delete(reservedId);
-		throw error;
-	} finally {
-		if (reservedId && !remote) reservedSessionIds.delete(reservedId);
-	}
-	if (remote) {
-		// Track a remote worker only once its launch is confirmed. A failed or
-		// unconfirmed launch is reported, never persisted: tracking it would leave a
-		// session that no later query can resolve.
-		try {
-			// Exit 255 is an SSH transport failure: the reply was lost, but the
-			// worker may have registered. The registry decides.
-			const recovered = r.code === 255 && (await remoteRegistry(opts.host!, registryDir!)).sessions.some((session) => session.id === reservedId);
-			const launchError = recovered ? undefined :
-				r.code !== 0
-					? remoteVersionHint(opts.host!, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output)`)
-					: (() => {
-							try {
-								return JSON.parse(r.stdout).id === reservedId ? undefined : `unexpected launch response: ${r.stdout.trim()}`;
-							} catch {
-								return `unexpected launch response: ${r.stdout.trim() || "(empty)"}`;
-							}
-						})();
-			if (launchError) {
-				return { error: `Remote launch on ${opts.host} failed and is not tracked: ${launchError}\nIf the host may still have started it, inspect it there: ${shq(BABYSIT_BIN)} --host ${shq(opts.host!)} --dir ${shq(registryDir!)} status -s ${shq(reservedId!)}` };
-			}
-			// Make every later snapshot include the new worker before it is tracked.
-			if (!recovered) await remoteRegistry(opts.host!, registryDir!);
-			const meta: Meta = { kind: "process", host: opts.host, registryDir, name: opts.name ?? reservedId, description: opts.description, command: opts.command, notificationGroup: opts.notificationGroup, notified: false, startedAt: Date.now(), timeoutMs: parseDurMs(opts.timeout) ?? undefined };
-			if (!writeMeta(reservedId!, meta)) {
-				const killed = await bs(["kill", "-s", reservedId!, "--json"], { host: opts.host, registryDir });
-				return { error: `Cannot persist remote identity for the worker started on ${opts.host}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
-			}
-			return { id: reservedId! };
-		} finally {
-			reservedSessionIds.delete(reservedId!);
+		const launched = await launchRegisteredSession(host, registryDir, reservedId, bsArgs);
+		if ("error" in launched) return launched;
+		const meta: Meta = {
+			kind: "process",
+			...(remote ? { host } : {}),
+			registryDir,
+			name: opts.name ?? reservedId,
+			description: opts.description,
+			command: opts.command,
+			notificationGroup: opts.notificationGroup,
+			notified: false,
+			startedAt: Date.now(),
+			timeoutMs: parseDurMs(opts.timeout) ?? undefined,
+		};
+		if (!writeMeta(reservedId, meta)) {
+			const killed = await bs(["kill", "-s", reservedId, "--json"], { host, registryDir });
+			return { error: `Cannot persist the identity of the worker started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
 		}
+		return { id: reservedId };
+	} finally {
+		reservedSessionIds.delete(reservedId);
 	}
-	if (r.code !== 0) {
+}
+
+/** Forward session environment as `run --env`; unset values keep the host's own. */
+function pushEnvArgs(bsArgs: string[], env: Record<string, string | undefined> | undefined, remote: boolean): void {
+	for (const [name, value] of Object.entries(env ?? {})) {
+		// PI_SESSION_FILE is a path on this machine.
+		if (value === undefined || (remote && name === "PI_SESSION_FILE") || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+		bsArgs.push("--env", `${name}=${value}`);
+	}
+}
+
+/**
+ * Run `babysit run -d ... --id ID` in a registry and confirm the session is
+ * registered before the caller tracks it. A failed or unconfirmed launch is
+ * reported, never tracked: tracking it would leave a session that no later
+ * query can resolve.
+ */
+async function launchRegisteredSession(
+	host: string,
+	registryDir: string,
+	id: string,
+	bsArgs: string[],
+): Promise<{ ok: true } | { error: string }> {
+	const r = await bs(bsArgs, { host, registryDir });
+	// Exit 255 is an SSH transport failure: the reply was lost, but the worker
+	// may have registered. The registry decides.
+	const recovered = r.code === 255 && (await registrySnapshot(host, registryDir)).sessions.some((session) => session.id === id);
+	const launchError = recovered ? undefined :
+		r.code !== 0
+			? remoteVersionHint(host, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and ${registryDir} is writable`)
+			: (() => {
+					try {
+						return JSON.parse(r.stdout).id === id ? undefined : `unexpected launch response: ${r.stdout.trim()}`;
+					} catch {
+						return `unexpected launch response: ${r.stdout.trim() || "(empty)"}`;
+					}
+				})();
+	if (launchError) {
 		return {
-			error:
-				r.stderr || r.stdout ||
-				`babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and ${ROOT} is writable`,
+			error: `Launch on ${hostLabel(host)} failed and is not tracked: ${launchError}` +
+				(r.code === 255 ? `\nIf the host may still have started it, inspect it there: ${commandFor(host, registryDir, "status", id)}` : ""),
 		};
 	}
-	let id: string;
-	try {
-		id = JSON.parse(r.stdout).id;
-	} catch {
-		return { error: `could not parse id from: ${r.stdout}` };
-	}
-	writeMeta(id, {
-		kind: "process",
-		name: opts.name ?? id,
-		description: opts.description,
-		command: opts.command,
-		notificationGroup: opts.notificationGroup,
-		notified: false,
-		startedAt: Date.now(),
-	});
-	return { id };
+	// Make every later snapshot include the new worker before it is tracked.
+	if (!recovered) await registrySnapshot(host, registryDir);
+	return { ok: true };
+}
+
+/** Shell command for a human to run `babysit <command> -s ID` against a registry. */
+function commandFor(host: string, registryDir: string, command: string, id: string): string {
+	return `${shq(BABYSIT_BIN)}${host === LOCAL_HOST ? "" : ` --host ${shq(host)}`} --dir ${shq(registryDir)} ${command} -s ${shq(id)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2776,8 +2561,13 @@ async function spawnSubagent(
 	if (opts.idleTimeout && opts.idleTimeout !== "none") {
 		bsArgs.push("--idle-timeout", opts.idleTimeout);
 	}
-	const reservedId = opts.name ? await reserveUniqueSessionId(opts.name) : undefined;
-	if (reservedId) bsArgs.push("--id", reservedId);
+	const id = await reserveUniqueSessionId(opts.name);
+	bsArgs.push("--id", id, "--cwd", opts.cwd);
+	pushEnvArgs(bsArgs, {
+		PI_BABYSIT_REAP_AFTER: reapAfter,
+		[SUBAGENT_DEPTH_ENV]: String(opts.depth),
+		[SUBAGENT_MAX_DEPTH_ENV]: String(opts.maxDepth),
+	}, false);
 	bsArgs.push(
 		"--",
 		PI_BIN,
@@ -2785,29 +2575,17 @@ async function spawnSubagent(
 	);
 	const launchCommand = bsArgs.slice(bsArgs.indexOf("--") + 1).join(" ");
 
-	let r: Awaited<ReturnType<typeof bs>>;
+	// Subagents run on this machine only (they need the local pi and temp
+	// files); their status still comes from the registry like every session.
+	let launched: Awaited<ReturnType<typeof launchRegisteredSession>>;
 	try {
-		r = await bs(bsArgs, {
-			cwd: opts.cwd,
-			env: {
-				PI_BABYSIT_REAP_AFTER: reapAfter,
-				[SUBAGENT_DEPTH_ENV]: String(opts.depth),
-				[SUBAGENT_MAX_DEPTH_ENV]: String(opts.maxDepth),
-			},
-		});
+		launched = await launchRegisteredSession(LOCAL_HOST, ROOT, id, bsArgs);
 	} finally {
-		if (reservedId) reservedSessionIds.delete(reservedId);
+		reservedSessionIds.delete(id);
 	}
-	if (r.code !== 0) {
+	if ("error" in launched) {
 		cleanupPromptTemp();
-		return { error: r.stderr || r.stdout || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and ${ROOT} is writable` };
-	}
-	let id: string;
-	try {
-		id = JSON.parse(r.stdout).id;
-	} catch {
-		cleanupPromptTemp();
-		return { error: `could not parse id from: ${r.stdout}` };
+		return launched;
 	}
 
 	// Stamp the kind IMMEDIATELY (with notified:true) so that if validation
@@ -2874,7 +2652,7 @@ async function spawnSubagent(
 	]);
 	if (startupProbe.code === 0) {
 		try {
-			const window = readLogWindowFrom(logPath(id), resp.offset);
+			const window = readLogWindowFrom(subagentLogFile(id), resp.offset);
 			const initialProgress = parseEvents(window.bytes.toString("utf8"));
 			if (initialProgress.errorMsg && initialProgress.modelCalls === 0) {
 				discardDelivery(delivery);
@@ -3094,8 +2872,8 @@ export function createWidgetComponent(
 // hint alongside an inline snapshot instead of spawning a tmux window itself.
 function sessionCliCommand(id: string, command: "log" | "attach"): string {
 	const meta = readMeta(id);
-	if (meta?.host) return `${shq(BABYSIT_BIN)} --host ${shq(meta.host)}${meta.registryDir ? ` --dir ${shq(meta.registryDir)}` : ""} ${command} -s ${shq(meta.remoteId ?? id)}`;
-	return `BABYSIT_DIR=${shq(ROOT)} ${shq(BABYSIT_BIN)} ${command} -s ${shq(id)}`;
+	if (meta?.host && !meta.registryDir) return `${shq(BABYSIT_BIN)} --host ${shq(meta.host)} ${command} -s ${shq(meta.remoteId ?? id)}`;
+	return commandFor(meta?.host ?? LOCAL_HOST, meta?.registryDir ?? ROOT, command, id);
 }
 
 /**
@@ -3557,39 +3335,21 @@ export function steeringInterruptedWaitText(ids: string[]): string {
 	);
 }
 
-const LOCAL_WAIT_POLL_MS = 50;
 const SUBAGENT_WAIT_POLL_MS = 100;
-const LOCAL_OUTPUT_SETTLE_MAX_MS = 1_000;
-
-/** Current local status; null when unknown. */
-function localStatusOf(id: string): BsSession | null {
-	return readLocalRegistry(ROOT, { ids: [id] }).sessions[0] ?? null;
-}
 
 /**
- * Block until a session is no longer running. Local sessions are watched
- * in-process through their status file; remote ones use `babysit wait`.
- * "timeout" from a remote wait is ambiguous (the child may exit 124), so
- * callers confirm it with a status lookup.
+ * Block until a session is no longer running, through `babysit wait` on its
+ * host. "timeout" is ambiguous (the child may exit 124), so callers confirm
+ * it with a status lookup. babysit records a terminal state only after the
+ * final output reached the log, so output read afterwards is complete.
  */
 async function waitForStop(
 	id: string,
 	limitMs: number | null,
 	signal?: AbortSignal,
 ): Promise<"stopped" | "timeout" | "interrupted"> {
-	if (!readMeta(id)?.host) {
-		const deadline = limitMs == null ? Number.POSITIVE_INFINITY : Date.now() + limitMs;
-		for (;;) {
-			if (signal?.aborted) return "interrupted";
-			const status = localStatusOf(id);
-			if (!status || status.state !== "running") return "stopped";
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) return "timeout";
-			if (await sleepUnlessAborted(Math.min(LOCAL_WAIT_POLL_MS, remaining), signal)) return "interrupted";
-		}
-	}
-
-	const t = limitMs != null ? `${Math.ceil(limitMs / 1000)}s` : "0";
+	// "0" means no limit to babysit, so a finite limit is at least 1ms.
+	const t = limitMs != null ? `${Math.max(1, Math.ceil(limitMs))}ms` : "0";
 	let w: Awaited<ReturnType<typeof bs>>;
 	let attempt = 0;
 	for (;;) {
@@ -3606,21 +3366,6 @@ async function waitForStop(
 	}
 	if (w.code === 130 && (await statusOf(id))?.state === "running") return "interrupted";
 	return w.code === 124 ? "timeout" : "stopped";
-}
-
-/**
- * babysit records a local exit before draining the PTY's final bytes into
- * output.log, then the supervisor exits. Wait (bounded) for that supervisor so
- * output read right after an exit is complete.
- */
-async function awaitLocalOutputSettled(id: string, signal?: AbortSignal): Promise<void> {
-	if (readMeta(id)?.host) return;
-	const deadline = Date.now() + LOCAL_OUTPUT_SETTLE_MAX_MS;
-	while (Date.now() < deadline) {
-		const status = localStatusOf(id);
-		if (!status?.supervisorAlive) return;
-		if (await sleepUnlessAborted(20, signal)) return;
-	}
 }
 
 // Wait for a PROCESS session: either until a regex appears in its output
@@ -3675,7 +3420,7 @@ async function waitForExit(
 			return { id, kind: "interrupted", ok: false, text: `wait for ${id} was interrupted.` };
 		}
 		if (waited === "timeout") {
-			// A remote 124 is ambiguous (timeout vs child exiting 124) — disambiguate.
+			// A 124 is ambiguous (timeout vs child exiting 124) — disambiguate.
 			const st0 = await statusOf(id);
 			if (st0?.state === "running") {
 				updateWaitReservation(id, "abandon");
@@ -3724,7 +3469,6 @@ async function waitForExit(
 	const meta = readMeta(id);
 	const workerDead = st.state === "dead" && st.exit_code == null;
 	const ok = st.exit_code === 0;
-	await awaitLocalOutputSettled(id, signal);
 	const output = await selectedProcessOutput(id, st, outputSelection, signal);
 	const runtime = processRuntime(st);
 	return {
@@ -4071,7 +3815,6 @@ export default function (pi: ExtensionAPI) {
 				: session.state === "dead" || session.exit_code == null
 					? "terminated"
 					: "failed";
-			await awaitLocalOutputSettled(session.id);
 			const output = await inlineOutput(session.id, session, NOTIFY_OUTPUT_MAX_BYTES);
 			const runtime = processRuntime(session);
 			const timing = runtime ? ` after ${runtime}` : "";
@@ -4100,7 +3843,6 @@ export default function (pi: ExtensionAPI) {
 		// immediately before the single send so concurrent wait/kill calls and newly
 		// started notification-group members are honored.
 		const refreshed = await listSessions();
-		if (refreshed.error) return;
 		const finalSessions = refreshed.sessions;
 		const metadataById = new Map<string, Meta>();
 		const notices = prepared.flatMap((notice) => {
@@ -4354,10 +4096,9 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		taskProgressCache.clear();
-		searchLogCache.clear();
 		settledSessionIds.clear();
 		closeRegistryChannels();
-		remoteHostBackoff.clear();
+		hostBackoff.clear();
 		armPolling();
 		const retentionDays = Number(process.env.PI_BABYSIT_RETENTION_DAYS ?? "3");
 		if (
@@ -4395,7 +4136,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		pollCtx = ctx;
 		if (pollTimer) clearInterval(pollTimer);
-		pollTimer = setInterval(() => runPollTick(), LOCAL_POLL_MS);
+		pollTimer = setInterval(() => runPollTick(), POLL_TICK_MS);
 	});
 
 	// Deliver anything that became ready while the agent was busy as soon as it
@@ -4422,10 +4163,6 @@ export default function (pi: ExtensionAPI) {
 		const generation = pollGeneration;
 		void (async () => {
 			const listed = await listSessions({ poll: true });
-			if (listed.error) {
-				if (generation === pollGeneration) pollNeeded = shouldKeepPollingAfterList(listed, readMeta);
-				throw new Error(listed.error);
-			}
 			// Finished sessions with nothing left to deliver never need another look.
 			const snapshot = listed.sessions.filter(
 				(session) =>
@@ -4448,7 +4185,7 @@ export default function (pi: ExtensionAPI) {
 			pruneTerminalSessionCache(taskProgressCache, snapshot, pendingTerminal);
 			if (generation !== pollGeneration) return;
 			pollNeeded = shouldKeepPolling(snapshot, readMeta);
-			pollDeferredUntilMs = pollNeeded ? pollDeferredUntil(snapshot, readMeta, remoteBackoffUntil) : 0;
+			pollDeferredUntilMs = pollNeeded ? pollDeferredUntil(snapshot, readMeta, hostBackoffUntil) : 0;
 		})()
 			.catch(() => {
 				// Keep polling armed after a transient CLI/filesystem error.
@@ -4680,8 +4417,7 @@ export default function (pi: ExtensionAPI) {
 			validateProcessHost(params.host);
 			const host = params.host && params.host !== "local" ? params.host : undefined;
 			if (isSubagent && (params.cwd !== undefined || host)) throw new Error("host/cwd are process-only options; remote subagents are not supported.");
-			if (host && params.retryOnWorkerDeath) throw new Error("Remote automatic launch retries are unsupported; reconcile the tracked session explicitly.");
-			if (isSubagent && !params.task) {
+				if (isSubagent && !params.task) {
 				return {
 					content: [{ type: "text", text: "profile 'subagent' requires `task`." }],
 					isError: true,
@@ -5125,14 +4861,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_id, params, signal) {
 			await requireBabysit();
 			if (!params.id) {
-				const { sessions, error } = await listSessions();
-				if (error) {
-					return {
-						content: [{ type: "text", text: `Could not list sessions: ${error}` }],
-						isError: true,
-						details: {},
-					};
-				}
+				const { sessions } = await listSessions();
 				if (sessions.length === 0) {
 					return { content: [{ type: "text", text: "No babysit sessions." }], details: { sessions: [] } };
 				}

@@ -11,6 +11,8 @@ const meta = path.join(root, "rpc-test", "meta");
 const session = path.join(root, "rpc-test", "sessions", "job");
 const calls = path.join(dir, "calls.log");
 const cli = path.join(dir, "babysit");
+	const realCli = Bun.which(process.env.PI_BABYSIT_CLI ?? "babysit");
+	expect(realCli).not.toBeNull();
 mkdirSync(meta, { recursive: true });
 mkdirSync(session, { recursive: true });
 writeFileSync(path.join(meta, "job.json"), JSON.stringify({
@@ -22,7 +24,12 @@ writeFileSync(cli, `#!/usr/bin/env bun
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.15.0');
+if (args[0] === '--version') console.log('babysit 0.15.1');
+else if (args.includes('events') || args.includes('log')) {
+ // Registry observation and log reads are the real babysit over the fixture layout.
+ const { spawnSync } = await import('node:child_process');
+ process.exit(spawnSync(${JSON.stringify(realCli)}, args, { stdio: 'inherit' }).status ?? 1);
+}
 else { console.error('unexpected command: ' + args.join(' ')); process.exit(1); }
 `, { mode: 0o755 });
 const script = path.join(dir, "scenario.ts");
@@ -66,7 +73,9 @@ try {
  assert(messages[0].content.includes('Background fixture'));
  assert.deepEqual(uiRequests, [], 'terminal-session polling must not emit UI requests');
  const spawned = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n').filter(Boolean);
- assert.deepEqual(spawned, ['--version'], 'local polling must not spawn the babysit CLI: ' + spawned.join(', '));
+ // One resident registry stream and one log read for the completion; nothing per tick.
+ const registry = ${JSON.stringify(path.join(root, "rpc-test"))};
+ assert.deepEqual(spawned, ['--version', '--dir ' + registry + ' events', '--dir ' + registry + ' log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
 } finally {
  supervisor.kill();
  await hooks.get('session_shutdown')({reason:'reload'});

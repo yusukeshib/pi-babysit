@@ -21,7 +21,7 @@ const args = process.argv.slice(2);
 let host = 'local'; if (args[0] === '--host') { host = args[1]; args.splice(0, 2); }
 if (args[0] === '--dir') args.splice(0, 2);
 fs.appendFileSync(${JSON.stringify(calls)}, host + ' ' + args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.15.0');
+if (args[0] === '--version') console.log('babysit 0.15.1');
 else if (host === 'beta') { console.error('ssh: connect to host beta: Connection refused'); process.exit(255); }
 else if (args[0] === 'events') {
 	const emit = value => console.log(JSON.stringify(value));
@@ -123,7 +123,7 @@ test("poller resolves missing and legacy remote workers", () => {
 		3_000,
 		`
 const text = JSON.stringify(messages);
-assert(text.includes('missing') && text.includes("not in gamma's babysit registry"), text);
+assert(text.includes('missing') && text.includes("not in the babysit registry on gamma"), text);
 assert(text.includes('legacy') && text.includes('no longer tracked') && text.includes('pi-old'), text);
 assert.equal(readMeta('missing').remoteTerminalState, 'dead');
 assert.equal(readMeta('missing').notified, true);
