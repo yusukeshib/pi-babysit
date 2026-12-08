@@ -1,6 +1,6 @@
 {
   "name": "@yusukeshib/pi-babysit",
-  "version": "0.9.3",
+  "version": "0.10.0",
   "description": "Run any shell command and pi subagents under babysit, with context-safe captured output.",
   "keywords": [
     "pi-package",
@@ -20,6 +20,7 @@
   "type": "module",
   "files": [
     "index.ts",
+    "registry-channel.ts",
     "agents.ts",
     "self-reap.ts",
     "format-stream.mjs",

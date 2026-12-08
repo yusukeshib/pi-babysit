@@ -24,8 +24,18 @@ function runScenario(prefix: string, fakeBabysit: string, metas: Record<string, 
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 let host = 'local'; if (args[0] === '--host') { host = args[1]; args.splice(0, 2); }
+if (args[0] === '--dir') args.splice(0, 2);
+const events = async sessions => {
+	const emit = value => console.log(JSON.stringify(value));
+	emit({ type: 'hello', protocol: 1 });
+	emit({ type: 'snapshot', sessions });
+	const rl = (await import('node:readline')).createInterface({ input: process.stdin });
+	rl.on('line', line => emit({ type: 'synced', sync: JSON.parse(line).sync }));
+	await new Promise(resolve => rl.on('close', resolve));
+	process.exit(0);
+};
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ host, args, cwd: process.cwd(), dir: process.env.BABYSIT_DIR ?? null }) + '\\n');
-if (args[0] === '--version') { console.log('babysit 0.14.8'); process.exit(0); }
+if (args[0] === '--version') { console.log('babysit 0.15.0'); process.exit(0); }
 ${fakeBabysit}
 `,
 		{ mode: 0o755 },
@@ -73,25 +83,40 @@ test("a failed or unconfirmed remote launch is never tracked", () => {
 	runScenario(
 		"pi-remote-launch-",
 		`
-if (args[0] === 'run' && host === 'denied') { console.error('Error: remote run outcome is unknown for session x\\n' + 'me@denied: Permission denied (publickey).'); process.exit(1); }
-if (args[0] === 'run' && host === 'lost') { console.error('Error: remote run outcome is unknown for session x\\nConnection to lost closed by remote host.'); process.exit(1); }
+if (args[0] === 'run' && host === 'denied') { console.error('me@denied: Permission denied (publickey).'); process.exit(255); }
+if (args[0] === 'run' && host === 'old') { console.error("error: unexpected argument '--dir' found"); process.exit(2); }
 if (args[0] === 'run' && host === 'garbled') { console.log('not json'); process.exit(0); }
-if (args[0] === 'run' && host === 'good') { console.log(JSON.stringify({ id: args[args.indexOf('--id') + 1] })); process.exit(0); }
-if (args[0] === 'list') { console.log(host === 'good' ? '[{"id":"x","state":"running","alive":true}]' : '[]'); process.exit(0); }
+if (args[0] === 'run' && (host === 'good' || host === 'dropped')) {
+	if (host === 'dropped') { console.error('Connection to dropped closed by remote host.'); process.exit(255); }
+	console.log(JSON.stringify({ id: args[args.indexOf('--id') + 1] })); process.exit(0);
+}
+if (args[0] === 'events' && host === 'denied') { console.error('me@denied: Permission denied (publickey).'); process.exit(255); }
+if (args[0] === 'events') await events(host === 'good' || host === 'dropped' ? [{ id: host, state: 'running', alive: true }] : []);
 console.error('unexpected ' + args.join(' ')); process.exit(1);
 `,
 		{},
 		`
 // Whatever the failure, an unconfirmed launch is reported and not persisted.
-for (const host of ['denied', 'lost', 'garbled']) {
+for (const host of ['denied', 'old', 'garbled']) {
 	const result = await call('run', { host, name: host, command: 'true', continueAfterStart: true });
 	assert(result.isError && result.content[0].text.includes('failed and is not tracked'), JSON.stringify(result));
 	assert(!fs.existsSync(metaPath(host)), host + ' left tracking behind');
 }
-const ok = await call('run', { host: 'good', name: 'good', command: 'true', continueAfterStart: true });
+const old = await call('run', { host: 'old', name: 'old', command: 'true', continueAfterStart: true });
+assert(old.content[0].text.includes('requires babysit 0.15.0 or newer on old'), JSON.stringify(old));
+// A lost reply is resolved through the registry: the worker exists, so track it.
+const dropped = await call('run', { host: 'dropped', name: 'dropped', command: 'true', continueAfterStart: true });
+assert(!dropped.isError, JSON.stringify(dropped));
+assert.equal(readMeta('dropped').host, 'dropped');
+const ok = await call('run', { host: 'good', name: 'good', command: 'true', cwd: '/srv/app', continueAfterStart: true });
 assert(!ok.isError, JSON.stringify(ok));
 assert.equal(readMeta('good').host, 'good');
+assert.equal(readMeta('good').registryDir, '~/.pi-babysit-remote/fake');
 assert.equal(readMeta('good').timeoutMs, 60_000);
+const launch = callLog().find(c => c.host === 'good' && c.args[0] === 'run');
+assert.deepEqual(launch.args.slice(launch.args.indexOf('--cwd'), launch.args.indexOf('--cwd') + 2), ['--cwd', '/srv/app']);
+assert.deepEqual(launch.args.slice(-3), ['sh', '-c', 'true']);
+assert.equal(launch.args[launch.args.indexOf('--id') + 1], 'good');
 `,
 	);
 }, 40_000);
@@ -102,13 +127,13 @@ test("poller resolves unreachable sessions once their timeout has elapsed", () =
 		"pi-remote-poll-",
 		`
 if (host === 'beta') { console.error('ssh: connect to host beta port 22: Connection refused'); process.exit(255); }
-if (args[0] === 'list') { console.log('[]'); process.exit(0); }
+if (args[0] === 'events') await events([]);
 console.error('error: session not found'); process.exit(1);
 `,
 		{
-			"timed-out": { kind: "process", host: "beta", remoteId: "remote-timed-out", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
-			"still-bounded": { kind: "process", host: "beta", remoteId: "remote-bounded", notified: false, startedAt: now, timeoutMs: 3_600_000 },
-			unbounded: { kind: "process", host: "beta", remoteId: "remote-unbounded", notified: false, startedAt: now - 300_000 },
+			"timed-out": { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
+			"still-bounded": { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now, timeoutMs: 3_600_000 },
+			unbounded: { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now - 300_000 },
 		},
 		`
 await new Promise(r => setTimeout(r, 4_000));

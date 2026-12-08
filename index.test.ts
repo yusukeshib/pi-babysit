@@ -41,8 +41,7 @@ import extension, {
 	isNotificationGroupReady,
 	isSupportedBabysitVersion,
 	lastLines,
-	LOCAL_STARTUP_GRACE_MS,
-	normalizeSession,
+		normalizeSession,
 	readLocalRegistry,
 	processRuntime,
 	stripTerminalOutput,
@@ -53,8 +52,6 @@ import extension, {
 	persistedRemoteSession,
 	processSessionEnvironment,
 	pruneTerminalSessionCache,
-	REMOTE_STARTUP_GRACE_MS,
-	remoteAbsenceIsAuthoritative,
 	readableLaunchCommand,
 	readLogBytesFrom,
 	resolveKillConfirmation,
@@ -430,11 +427,11 @@ test("babysit_run renders a status label for quick and background results", () =
 	).toContain("<error>TERMINATED</error>");
 });
 
-test("babysit version policy requires 0.13.0 or newer", () => {
-	expect(isSupportedBabysitVersion("babysit 0.12.9")).toBe(false);
-	expect(isSupportedBabysitVersion("babysit 0.13.0-beta.1")).toBe(false);
-	expect(isSupportedBabysitVersion("babysit 0.13.0")).toBe(true);
-	expect(isSupportedBabysitVersion("babysit 0.14.0-beta.1")).toBe(true);
+test("babysit version policy requires 0.15.0 or newer", () => {
+	expect(isSupportedBabysitVersion("babysit 0.14.8")).toBe(false);
+	expect(isSupportedBabysitVersion("babysit 0.15.0-beta.1")).toBe(false);
+	expect(isSupportedBabysitVersion("babysit 0.15.0")).toBe(true);
+	expect(isSupportedBabysitVersion("babysit 0.16.0-beta.1")).toBe(true);
 	expect(isSupportedBabysitVersion("babysit 1.0.0")).toBe(true);
 	expect(isSupportedBabysitVersion("unknown")).toBe(false);
 });
@@ -1344,19 +1341,9 @@ test("kill confirmation validates both backend acknowledgement and terminal stat
 	});
 });
 
-test("remote absence is authoritative only after launch and registration settle", () => {
-	const now = 1_000_000;
-	expect(remoteAbsenceIsAuthoritative(undefined, undefined, now)).toBe(true);
-	expect(remoteAbsenceIsAuthoritative(now - REMOTE_STARTUP_GRACE_MS - 1, undefined, now)).toBe(true);
-	expect(remoteAbsenceIsAuthoritative(now - 1_000, undefined, now)).toBe(false);
-	// In-flight launch, however old the metadata is.
-	expect(remoteAbsenceIsAuthoritative(now - 3_600_000, Number.POSITIVE_INFINITY, now)).toBe(false);
-	// A slow launch that just returned still gets the full registration grace.
-	expect(remoteAbsenceIsAuthoritative(now - 3_600_000, now - 1_000, now)).toBe(false);
-	expect(remoteAbsenceIsAuthoritative(now - 3_600_000, now - REMOTE_STARTUP_GRACE_MS - 1, now)).toBe(true);
-
-	expect(persistedRemoteSession("job", "h", { remoteId: "r" })).toBeNull();
-	expect(persistedRemoteSession("job", "h", { remoteId: "r", remoteTerminalState: "exited", remoteExitCode: 2 })).toEqual({
+test("persisted remote states stay final", () => {
+expect(persistedRemoteSession("job", "h", {})).toBeNull();
+	expect(persistedRemoteSession("job", "h", { remoteTerminalState: "exited", remoteExitCode: 2 })).toEqual({
 		id: "job",
 		host: "h",
 		state: "exited",
@@ -1364,7 +1351,7 @@ test("remote absence is authoritative only after launch and registration settle"
 		exit_code: 2,
 		note: null,
 	});
-	expect(persistedRemoteSession("job", "h", { remoteId: "r", remoteTerminalState: "dead" })?.note).toContain("not in h's babysit registry");
+	expect(persistedRemoteSession("job", "h", { remoteTerminalState: "dead" })?.note).toContain("not in h's babysit registry");
 	const timed = persistedRemoteSession("job", "h", {
 		remoteTerminalState: "exited",
 		remoteTiming: { started_at: "2026-01-01T00:00:00Z", last_change: "2026-01-01T00:01:12Z" },
@@ -2416,16 +2403,10 @@ test("the local registry is read from babysit's on-disk layout like `babysit lis
 		session("broken", "{not json");
 		mkdirSync(path.join(root, "sessions", "no-meta-yet"), { recursive: true });
 
-		const pending = new Map([
-			["launching", 1_000],
-			["no-meta-yet", 1_000],
-			["live", 1_000],
-			["gone", 1_000 - LOCAL_STARTUP_GRACE_MS - 1],
-		]);
-		const listed = readLocalRegistry(root, {}, pending, 1_000);
+const listed = readLocalRegistry(root);
 		expect(listed.error).toBeUndefined();
 		const byId = Object.fromEntries(listed.sessions.map((s) => [s.id, s]));
-		expect(Object.keys(byId).sort()).toEqual(["booting", "crashed", "done", "launching", "live", "no-meta-yet"]);
+		expect(Object.keys(byId).sort()).toEqual(["booting", "crashed", "done", "live"]);
 		expect(byId.live).toMatchObject({ state: "running", alive: true, note: "needs input", supervisorAlive: true });
 		expect(byId.crashed).toMatchObject({ state: "dead", alive: false, exit_code: null, supervisorAlive: false });
 		expect(byId.done).toMatchObject({ state: "exited", alive: false, exit_code: 7 });
@@ -2433,11 +2414,6 @@ test("the local registry is read from babysit's on-disk layout like `babysit lis
 		expect(processRuntime(byId.live)).toBeUndefined();
 		expect(processRuntime(byId.crashed)).toBeUndefined();
 		expect(byId.booting).toMatchObject({ state: "running", alive: true });
-		// Launched ids without a registered session stay running during the grace;
-		// registered or expired ids leave the pending set.
-		expect(byId.launching).toMatchObject({ state: "running" });
-		expect(byId["no-meta-yet"]).toMatchObject({ state: "running" });
-		expect([...pending.keys()].sort()).toEqual(["launching", "no-meta-yet"]);
 		// Most recently changed first, like babysit.
 		const order = listed.sessions.map((s) => s.id).filter((id) => ["live", "crashed", "done"].includes(id));
 		expect(order).toEqual(["done", "live", "crashed"]);
