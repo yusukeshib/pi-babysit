@@ -13,7 +13,7 @@ It retires both `@mjakl/pi-processes` (the `process` tool) and the old
 pi install npm:@yusukeshib/pi-babysit
 ```
 
-Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.15.0 or
+Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.15.1 or
 newer** (the extension does **not** auto-install it):
 
 ```sh
@@ -22,7 +22,7 @@ cargo install --git https://github.com/yusukeshib/babysit
 
 or grab a prebuilt binary from the
 [releases](https://github.com/yusukeshib/babysit/releases) and put it on your
-`PATH`. If it is missing or older than 0.15.0, every tool and the `/babysit`
+`PATH`. If it is missing or older than 0.15.1, every tool and the `/babysit`
 command fail with upgrade instructions.
 
 ## The model
@@ -104,9 +104,35 @@ falling back to their command, task, or other arguments. Callers must supply a
 description for every new call; blank or missing values are rejected before
 execution.
 
+## One model for every host
+
+Every session lives in a babysit registry identified by a host and a state root:
+this machine (`host` omitted or `"local"`) uses the Pi session's root under
+`PI_BABYSIT_DIR`; an SSH host uses `~/.pi-babysit-remote/<pi-session-id>` there.
+Every operation is the same babysit command with the registry named explicitly,
+`babysit [--host H] --dir D <command>`, so status, waits, logs, search, kill and
+failure handling behave identically on every host:
+
+- **Status** comes from one persistent `babysit [--host H] --dir D events`
+  connection per registry, which pushes registry changes; explicit checks add a
+  sync barrier on it. The background poller reads the pushed snapshot without
+  spawning anything per tick.
+- **Waits** use `babysit wait`. babysit records a terminal state only after the
+  final output reached the log, so output read after an exit is complete.
+- **Output** is read with `babysit log` (`--tail`, and `--grep` for `pattern`,
+  which is a Rust regex). Results show an executable
+  `babysit [--host …] --dir … log -s …` command as the log locator.
+- **Launches** pass `--id`, `--cwd` and `--env` to `babysit run -d`. A session
+  has the same id on its host as in Pi and is tracked only after babysit
+  confirmed its registration.
+
+Subagents run on this machine only: they need the local `pi` and temporary
+files. Their status still comes from the registry like every session; their raw
+Pi RPC event stream is parsed from the local `output.log`.
+
 ## Remote processes over SSH
 
-Install `babysit` 0.15.0 or newer on both machines, and configure
+Install `babysit` 0.15.1 or newer on both machines, and configure
 non-interactive SSH access. An older remote babysit is reported as such.
 SSH aliases, keys, known hosts, and ProxyJump are handled by babysit/SSH;
 pi-babysit does not install remote software or copy credentials.
@@ -119,63 +145,51 @@ babysit_send { description: "Evaluate a value in the remote REPL", id: "remote-r
 babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
 ```
 
-`host` omitted (or `"local"`) preserves local behavior. `cwd` is process-only:
-local default is Pi's cwd; remote default is the remote login home, **never**
-the local checkout. Remote commands use POSIX `sh`; cwd and Pi metadata
-environment values are passed as babysit `--cwd`/`--env` arguments (visible in
-remote process listings, so never pass secrets that way). The local
-`PI_SESSION_FILE` and shell path are not forwarded. Remote subagents and `retryOnWorkerDeath` are explicitly unsupported.
+What differs between hosts are facts of the host, not code paths. `cwd`
+defaults to Pi's cwd on this machine and to the login home on an SSH host,
+**never** the local checkout. Commands run in `$SHELL` here and POSIX `sh` on an
+SSH host. Pi metadata environment values are passed as `--env` arguments
+(visible in process listings, so never pass secrets that way); the local
+`PI_SESSION_FILE` path is not forwarded to SSH hosts. Remote subagents are
+unsupported.
 
-A remote session has the same id on the host as in Pi. Each Pi session uses its
-own babysit state root on every remote host, `~/.pi-babysit-remote/<pi-session-id>`,
-so manual remote sessions (in `~/.babysit`) are never listed, adopted, or killed.
-Status comes from one persistent `babysit --host … events` connection per host,
-which pushes registry changes; explicit checks add a sync barrier on it.
-Resume the same Pi session to reconnect. Remote logs stay remote: results show
-an executable `babysit --host … --dir … log -s …` locator instead of a local file path.
-Remote output is a bounded tail (200 lines by default) or CLI `--grep` search
-(no local line numbers). The passive widget shows host/state and the session
-description; it never fetches or mirrors remote output.
+The remote state root is separate from `~/.pi-babysit` so a pi-babysit GC
+running on that host never collects it, and manual sessions (in `~/.babysit`)
+are never listed, adopted, or killed. Resume the same Pi session to reconnect.
+Remote logs stay on the host and are never deleted by pi-babysit.
 
-An SSH failure is **unknown status**, not process exit. Remote workers may
-survive disconnects. A remote session is tracked only after babysit confirmed
-its registration. If the SSH reply to a launch is lost, the host's registry
-decides whether the worker exists. A failed launch is reported with a
-`babysit --host … --dir … status` command for inspecting the host, and nothing
-is persisted, so it can never become a session that no query resolves. Attached
-foreground interruption stops the local SSH transport immediately (the CLI runs
-in its own process group), then explicitly kills the remote worker and claims cleanup
-only after terminal-state confirmation; unreachable cleanup is reported as
-unverified. Detached waits do not own the worker. Pi quit attempts cleanup of
-tracked workers, reporting unverified remote cleanup to stderr. Local GC retains
-roots with unresolved remote identities; it never deletes/prunes remote logs.
-After reconnecting, check or kill tracked workers to establish terminal status
-before local retention can collect their metadata.
+A registry connection failure (for example SSH) is **unknown status**, not
+process exit. Workers may survive disconnects. If the reply to a launch is
+lost, the registry decides whether the worker exists; a failed launch is
+reported with a `babysit … status` command for inspecting the host, and nothing
+is persisted. Attached foreground interruption stops the transport immediately
+(the CLI runs in its own process group), then explicitly kills the worker and
+claims cleanup only after terminal-state confirmation; unreachable cleanup is
+reported as unverified. Detached waits do not own the worker. Pi quit attempts
+cleanup of tracked workers (and of untracked work in this machine's root, which
+commands inherit as `BABYSIT_DIR`), reporting unverified cleanup to stderr.
+Local GC retains roots with unresolved remote identities.
 
-When a host answers but its registry does not list a tracked worker (for
-example a record removed on the host), the session is
-resolved as `dead` with a "not in the host's babysit registry" note: it sends one
-completion notification, leaves the widget, and becomes collectable. A persisted
-terminal state (`exited`/`killed`, with its exit code, or `dead`) is final, so a
-finished session never reappears as running/unknown while its host is
-unreachable. `babysit_kill` on a `dead` session (local or remote) succeeds
-without a live worker to signal and suppresses its notification.
+When a registry answers but does not list a tracked worker (for example a
+record removed on the host), the session is resolved as `dead` with a "not in
+the babysit registry" note: it sends one completion notification, leaves the
+widget, and becomes collectable. A persisted terminal state (`exited`/`killed`,
+with its exit code, or `dead`) is final, so a finished session never reappears
+as running/unknown while its registry is unreachable. `babysit_kill` on a `dead`
+session succeeds without a live worker to signal and suppresses its notification.
 
-Remote launches record their absolute `timeout`, which babysit enforces on the
-remote worker itself. When the host cannot be reached and that timeout plus a
-60s grace has elapsed, the worker has necessarily stopped: the session resolves
-as `dead` with a note that exit status and output are unavailable, notifies
-once, and stops being polled. A later successful observation supersedes it.
-Sessions started with `timeout: "none"` have no such
-bound and stay unknown while the host is unreachable.
+Launches record their absolute `timeout`, which babysit enforces on the worker
+itself. When the registry cannot be reached and that timeout plus a 60s grace
+has elapsed, the worker has necessarily stopped: the session resolves as `dead`
+with a note that exit status and output are unavailable, notifies once, and
+stops being polled. A later successful observation supersedes it. Sessions
+started with `timeout: "none"` have no such bound.
 
-The background poller only connects to hosts that still have unsettled tracked
-sessions and reads their pushed registry snapshot without a round trip. When a
-host's connection keeps failing, the poller re-dials it at most once every 2.5s, with backoff (free for two
-consecutive failures, then 5s doubling up to 60s), and sleeps while such sessions
-are the only pending work. Unless a terminal state was persisted earlier, their
-status stays "unknown"; an SSH failure is never reported as an exit. Explicit `babysit_check`/`wait`/`kill` calls always query
-the host.
+The background poller only connects to registries that still have unsettled
+tracked sessions. When a host's connection keeps failing, the poller re-dials it
+at most once every 2.5s, with backoff (free for two consecutive failures, then
+5s doubling up to 60s), and sleeps while such sessions are the only pending
+work. Explicit `babysit_check`/`wait`/`kill` calls always query the registry.
 
 ## Commands (human)
 
@@ -192,8 +206,8 @@ Older sessions fall back to their command or task. Rows truncate to terminal wid
 with `…`. In fullscreen mode, click the single `⧉` icon at the right edge of a row
 to copy that session's shell-quoted `babysit log` command (for a local subagent,
 its log file path; see [Viewing a subagent transcript](#viewing-a-subagent-transcript)).
-The command includes the local
-`BABYSIT_DIR` or remote host/worker ID, without executing the command or changing
+The command names the registry
+(`--dir`, plus `--host` for SSH hosts), without executing the command or changing
 the input buffer. The icon changes in place: `…` while copying, `✓` on success,
 or `!` on failure. The result stays visible for two seconds before returning to
 `⧉`, including across list refreshes. Only the icon is clickable; rows never expand.
@@ -207,8 +221,8 @@ use Pi's tool-output toggle (`Ctrl+O` by default).
 ## Logs without context flooding
 
 `babysit_run`, `babysit_wait`, and automatic completion notifications always
-return lifecycle metadata and the absolute path to the complete local `output.log`
-(or a remote CLI log locator for SSH processes).
+return lifecycle metadata and the `babysit … log -s …` command that prints the
+complete output.
 Explicit run/wait results inline complete output up to 8 KB; unsolicited
 completion notifications use a stricter 2 KB per-process output cap and an 8 KB
 aggregate message cap. Process exits observed in one poll share one message and
@@ -228,7 +242,7 @@ result cap; `babysit_check.maxBytes` can raise or lower that per call (up to
 multi-session wait results default to the 8 KB inline-output limit and can opt
 into a larger cap with `maxBytes`. Foreground runs can apply `returnPattern` or
 `returnLines` before output enters context, avoiding a follow-up check turn.
-Pattern search returns the latest matching lines with line numbers. Prefer a
+Pattern search returns the latest matching lines (`babysit log --grep`). Prefer a
 targeted pattern over a broad tail, and do not read a potentially large log file
 in full. Subagent crashes return structured errors plus the full log path, never
 a raw RPC JSON tail.
@@ -346,13 +360,9 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   deliverable exit observed in that poll (deduped via `meta/<id>.json`). Waiting
   for idleness prevents an immediately-following `babysit_wait` from racing the
   poller and receiving a duplicate completion; exits that happened during a run
-  are delivered as soon as the agent settles. Local status is read directly from
-  babysit's on-disk registry (`sessions/<id>/{meta.json,status.json,note}`) and
-  local logs are read from `output.log` with `babysit log`'s terminal-control
-  stripping, so local polling, waits, and output collection spawn no `babysit`
-  process. Before reading a just-finished session's output, the poller waits
-  (up to 1s) for the babysit supervisor to exit, because babysit records the exit
-  before it flushes the final PTY output. Background process calls emitted
+  are delivered as soon as the agent settles. Status comes from the registry's
+  persistent `babysit events` stream on every host, so polling spawns nothing per
+  tick; a finished session's output is read once with `babysit log`. Background process calls emitted
   together in one assistant message automatically share a notification group;
   an explicit `notificationGroup` overrides this. Group members wait for every
   currently running member to stop and then share one notification even when
@@ -418,7 +428,7 @@ session totals.
 | `PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES` | `8000` | hard cap for one aggregated completion notification |
 | `PI_BABYSIT_ALLOW_BASH` | unset | set to `1` to bypass direct-Bash redirection (emergency escape hatch) |
 
-Requires `babysit` 0.15.0 or newer and `pi` on `PATH`. The extension does **not**
+Requires `babysit` 0.15.1 or newer and `pi` on `PATH`. The extension does **not**
 auto-install `babysit`: if the binary is missing or too old, every tool and the
 `/babysit` command fail with install instructions (`cargo install --git
 https://github.com/yusukeshib/babysit` or a prebuilt release), and a warning is

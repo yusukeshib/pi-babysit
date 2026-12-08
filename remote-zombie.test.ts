@@ -3,15 +3,15 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { REMOTE_TIMEOUT_GRACE_MS, remoteTimeoutElapsed } from "./index.ts";
+import { TIMEOUT_GRACE_MS, timeoutElapsed } from "./index.ts";
 
 test("a remote timeout bounds how long an unreachable worker can run", () => {
 	const startedAt = 1_000_000;
-	expect(remoteTimeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_000 + REMOTE_TIMEOUT_GRACE_MS)).toBe(false);
-	expect(remoteTimeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_001 + REMOTE_TIMEOUT_GRACE_MS)).toBe(true);
+	expect(timeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_000 + TIMEOUT_GRACE_MS)).toBe(false);
+	expect(timeoutElapsed({ startedAt, timeoutMs: 60_000 }, startedAt + 60_001 + TIMEOUT_GRACE_MS)).toBe(true);
 	// Unbounded (`timeout: none`) and legacy metadata never resolve this way.
-	expect(remoteTimeoutElapsed({ startedAt }, Number.MAX_SAFE_INTEGER)).toBe(false);
-	expect(remoteTimeoutElapsed({ timeoutMs: 1 }, Number.MAX_SAFE_INTEGER)).toBe(false);
+	expect(timeoutElapsed({ startedAt }, Number.MAX_SAFE_INTEGER)).toBe(false);
+	expect(timeoutElapsed({ timeoutMs: 1 }, Number.MAX_SAFE_INTEGER)).toBe(false);
 });
 
 function runScenario(prefix: string, fakeBabysit: string, metas: Record<string, object>, body: string): void {
@@ -35,7 +35,7 @@ const events = async sessions => {
 	process.exit(0);
 };
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ host, args, cwd: process.cwd(), dir: process.env.BABYSIT_DIR ?? null }) + '\\n');
-if (args[0] === '--version') { console.log('babysit 0.15.0'); process.exit(0); }
+if (args[0] === '--version') { console.log('babysit 0.15.1'); process.exit(0); }
 ${fakeBabysit}
 `,
 		{ mode: 0o755 },
@@ -103,7 +103,7 @@ for (const host of ['denied', 'old', 'garbled']) {
 	assert(!fs.existsSync(metaPath(host)), host + ' left tracking behind');
 }
 const old = await call('run', { host: 'old', name: 'old', command: 'true', continueAfterStart: true });
-assert(old.content[0].text.includes('requires babysit 0.15.0 or newer on old'), JSON.stringify(old));
+assert(old.content[0].text.includes('requires babysit 0.15.1 or newer on old'), JSON.stringify(old));
 // A lost reply is resolved through the registry: the worker exists, so track it.
 const dropped = await call('run', { host: 'dropped', name: 'dropped', command: 'true', continueAfterStart: true });
 assert(!dropped.isError, JSON.stringify(dropped));

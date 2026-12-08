@@ -18,6 +18,7 @@ const save=()=>{fs.writeFileSync(file+'.tmp',JSON.stringify(state));fs.renameSyn
 let host='local'; if(args[0]==='--host') {host=args[1]; args.splice(0,2);}
 if(args[0]==='--dir') args.splice(0,2);
 const command=args[0]; const id=args[args.indexOf('-s')+1];
+if(command==='events' && host==='local' && state.localBroken){console.error('cannot read babysit registry'); save(); process.exit(1);}
 if(command==='events' && !state.offline){
  save();
  const emit = value => console.log(JSON.stringify(value));
@@ -27,7 +28,7 @@ if(command==='events' && !state.offline){
  rl.on('line',line=>{if(JSON.parse(fs.readFileSync(file,'utf8')).offline){console.error('SSH unavailable');process.exit(255);} for(const session of snapshot()) emit({type:'changed',session}); emit({type:'synced',sync:JSON.parse(line).sync});});
  await new Promise(resolve=>rl.on('close',resolve)); process.exit(0);
 }
-if(command==='--version') console.log('babysit 0.15.0');
+if(command==='--version') console.log('babysit 0.15.1');
 else if(state.offline && host!=='local') {console.error('SSH unavailable'); save(); process.exit(255);}
 else if(command==='list') {if(host==='local') {console.error('local status must be read from disk');save();process.exit(1);} console.log(JSON.stringify(Object.values(state.sessions[host]??{})));}
 else if(command==='run') {const rid=args[args.indexOf('--id')+1]; if(rid.length>64 || !/^[A-Za-z0-9_.-]+$/.test(rid)) {console.error('session id too long or invalid (max 64)');save();process.exit(1);} (state.sessions[host]??={})[rid]={id:rid,state:'running',alive:true}; if(state.failLaunch) {console.error('lost launch reply'); save(); process.exit(255);} console.log(state.malformed?'not json':JSON.stringify({id:rid}));}
@@ -89,7 +90,7 @@ set({malformed:true}); const malformed=await call('run',{host:'alpha',name:'malf
 const writeMetaFile=(id,value)=>fs.writeFileSync(process.env.PI_BABYSIT_DIR+'/meta/'+id+'.json',JSON.stringify(value));
 writeMetaFile('ghost',{kind:'process',host:'alpha',registryDir:'~/.pi-babysit-remote/fake',name:'ghost',notified:false,startedAt:Date.now()-60000});
 const ghostCheck=await call('check',{id:'ghost'}); assert(!ghostCheck.isError,JSON.stringify(ghostCheck)); assert.equal(meta('ghost').remoteTerminalState,'dead');
-const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes('nothing left to kill'),JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes("not in alpha's babysit registry")); assert(meta('ghost').killNotificationSuppressed);
+const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes('nothing left to kill'),JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes("not in the babysit registry on alpha")); assert(meta('ghost').killNotificationSuppressed);
 // Widget refreshes are passive: no log commands, input hooks, or terminal rows.
 const logReads=()=>read().calls.filter(c=>c.args.includes('log')).length;
 const beforeWidget=logReads();
@@ -114,9 +115,9 @@ await new Promise(r=>setTimeout(r,5500)); assert.equal(messages.length,0);
 const recovered=read(); recovered.offline=false; Object.assign(recovered.sessions.alpha['uncertain'],{state:'exited',exit_code:0}); fs.writeFileSync(process.env.FAKE_STATE,JSON.stringify(recovered));
 await new Promise(r=>setTimeout(r,8200)); assert.equal(messages.length,1,JSON.stringify(messages)); assert(JSON.stringify(messages).includes('uncertain')); assert(JSON.stringify(messages).includes('alpha'));
 await hooks.get('session_shutdown')({reason:'reload'});
-// A failed local list must not skip reachable tracked remote cleanup.
-set({finish:false}); const shutdown=await call('run',{host:'beta',name:'shutdown-remote',command:'sleep 10',continueAfterStart:true}); assert(!shutdown.isError,JSON.stringify(shutdown)); const shutdownMeta=JSON.parse(fs.readFileSync(root+'/fake/meta/shutdown-remote.json','utf8')); fs.mkdirSync(root+'/fake',{recursive:true}); fs.rmSync(root+'/fake/sessions',{recursive:true,force:true}); fs.writeFileSync(root+'/fake/sessions','not a directory'); const cleanupErrors=[]; const originalError=console.error; console.error=(...args)=>cleanupErrors.push(args.join(' ')); try {await hooks.get('session_shutdown')({reason:'quit'});} finally {console.error=originalError;}
-assert.equal(read().sessions.beta[shutdown.details.id].state,'killed'); assert(cleanupErrors.some(text=>text.includes('Local babysit shutdown cleanup unknown')&&text.includes('cannot read babysit registry'))); assert(!read().calls.some(c=>c.args.includes('-s')&&c.args[c.args.indexOf('-s')+1]==='manual')); console.log('remote scenarios passed');
+// A failed local registry must not skip reachable tracked remote cleanup.
+set({finish:false}); const shutdown=await call('run',{host:'beta',name:'shutdown-remote',command:'sleep 10',continueAfterStart:true}); assert(!shutdown.isError,JSON.stringify(shutdown)); const shutdownMeta=JSON.parse(fs.readFileSync(root+'/fake/meta/shutdown-remote.json','utf8')); set({localBroken:true}); const cleanupErrors=[]; const originalError=console.error; console.error=(...args)=>cleanupErrors.push(args.join(' ')); try {await hooks.get('session_shutdown')({reason:'quit'});} finally {console.error=originalError;}
+assert.equal(read().sessions.beta[shutdown.details.id].state,'killed'); assert(cleanupErrors.some(text=>text.includes('Babysit shutdown cleanup unknown on this machine')&&text.includes('cannot read babysit registry')),JSON.stringify(cleanupErrors)); assert(!read().calls.some(c=>c.args.includes('-s')&&c.args[c.args.indexOf('-s')+1]==='manual')); console.log('remote scenarios passed');
 `);
  try {
   const result = spawnSync(process.execPath, [script], { cwd: import.meta.dir, env: { ...process.env, PI_BABYSIT_CLI: fake, PI_BABYSIT_DIR: path.join(dir, "root"), FAKE_STATE: state }, encoding: "utf8", timeout: 60_000 });

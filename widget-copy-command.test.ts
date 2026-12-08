@@ -18,7 +18,7 @@ test("widget icons copy log commands or subagent log paths without executing log
 		[agentId, { kind: "subagent", task: "Legacy agent task" }],
 		[remoteId, { kind: "process", description: "Remote build", host: "user@server", registryDir: "~/rd/it's" }],
 	] as const) writeFileSync(path.join(root, "meta", `${id}.json`), JSON.stringify(meta));
-	// Local sessions are read from babysit's on-disk registry.
+	// The subagent's raw RPC log exists on disk; status comes from the fake registry.
 	for (const id of [localId, agentId]) {
 		const sessionDir = path.join(root, "sessions", id);
 		mkdirSync(sessionDir, { recursive: true });
@@ -34,9 +34,9 @@ const state=JSON.parse(fs.readFileSync(file,'utf8'));
 const args=process.argv.slice(2);
 state.calls.push({args,root:process.env.BABYSIT_DIR});
 fs.writeFileSync(file,JSON.stringify(state));
-if(args[0]==='--version') console.log('babysit 0.15.0');
-else if(args.includes('run')) console.log(JSON.stringify({id:args[args.indexOf('--id')+1]}));
-else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:[{id:${JSON.stringify(remoteId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>emit({type:'synced',sync:JSON.parse(line).sync})); await new Promise(r=>rl.on('close',r));}
+if(args[0]==='--version') console.log('babysit 0.15.1');
+else if(args.includes('run')) {const id=args[args.indexOf('--id')+1]; state.launched=[...(state.launched??[]),id]; fs.writeFileSync(file,JSON.stringify(state)); console.log(JSON.stringify({id}));}
+else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:${JSON.stringify(remoteId)},state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>{if(!args.includes('--host')) for(const id of JSON.parse(fs.readFileSync(file,'utf8')).launched??[]) emit({type:'changed',session:{id,state:'running'}}); emit({type:'synced',sync:JSON.parse(line).sync});}); await new Promise(r=>rl.on('close',r));}
 else if(args.includes('list')) console.log(JSON.stringify(args.includes('--host')?[{id:"worker'quoted",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]));
 else if(args.includes('log')) console.log('selected log');
 else if(args.includes('screenshot')) console.log('selected screen');
@@ -71,7 +71,7 @@ const click=async id=>{
  await new Promise(resolve=>setImmediate(resolve));
 };
 for(const [id,expectedArgs,local] of [
- [${JSON.stringify(localId)},['log','-s',${JSON.stringify(localId)}],true],
+ [${JSON.stringify(localId)},['--dir',${JSON.stringify(root)},'log','-s',${JSON.stringify(localId)}],false],
  [${JSON.stringify(agentId)},null,true],
  [${JSON.stringify(remoteId)},['--host','user@server','--dir',"~/rd/it's",'log','-s',${JSON.stringify(remoteId)}],false],
 ]) {
