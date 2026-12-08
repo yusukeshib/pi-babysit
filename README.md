@@ -36,7 +36,7 @@ reachable from anywhere (`~/.pi-babysit/<pi-session-id>/`). Two kinds:
 | **subagent** | `babysit_run { description, profile: "subagent", task }` | `agent_settled` in the RPC event stream (worker remains reusable during its idle grace) | `foreground: true` returns the answer and nested usage in the same tool call; background workers must be collected with `babysit_wait` before the parent finishes, and remain reusable until self-reap |
 
 The **profile is a tool parameter, not a separate tool set**: domain knowledge
-(RPC bookkeeping, per-task byte offsets, parked-turn detection, PTY-safe
+(RPC bookkeeping, per-task byte offsets, parked-turn detection, inline
 message delivery, spawn validation) lives in code, while the LLM sees one small
 generic surface.
 
@@ -126,14 +126,26 @@ failure handling behave identically on every host:
   has the same id on its host as in Pi and is tracked only after babysit
   confirmed its registration.
 
-Subagents run on this machine only: they need the local `pi` and temporary
-files. Their status still comes from the registry like every session; their raw
-Pi RPC event stream is parsed from the local `output.log`.
+Subagents use the same registries and commands, so `host` works for them too:
+
+- **Launch** runs `pi --mode rpc` on the host through `babysit run -d`. A small
+  `sh` wrapper turns the PTY's canonical mode and echo off first, so tasks and
+  steering messages of any length travel inline through `babysit send`; no
+  temporary files are involved. The worker is marked with
+  `PI_BABYSIT_SUBAGENT=1`, and the host's own pi-babysit then installs the
+  self-reaper.
+- **Progress** comes from Pi's RPC event stream, read with
+  `babysit log --raw --since N --json` once and then streamed by one resident
+  `babysit log --raw --follow --since N` per running subagent. Results show
+  `babysit [--host …] --dir … log -s … --raw` as the log locator.
 
 ## Remote processes over SSH
 
 Install `babysit` 0.15.1 or newer on both machines, and configure
-non-interactive SSH access. An older remote babysit is reported as such.
+non-interactive SSH access. Remote subagents also need `pi` on the host's
+`PATH` (with its own model credentials) and pi-babysit 0.12.0 or newer installed
+there; an older remote pi-babysit still runs the subagent, but it is not
+self-reaped (the absolute `timeout` still applies). An older remote babysit is reported as such.
 SSH aliases, keys, known hosts, and ProxyJump are handled by babysit/SSH;
 pi-babysit does not install remote software or copy credentials.
 
@@ -143,6 +155,7 @@ babysit_run { description: "Open a remote Python REPL", host: "user@server", com
 babysit_check { description: "Read the remote REPL screen", id: "remote-repl", screen: true }
 babysit_send { description: "Evaluate a value in the remote REPL", id: "remote-repl", text: "print(42)" }
 babysit_kill { description: "Close the remote REPL", id: "remote-repl" }
+babysit_run { description: "Review the Linux build", host: "yusuke-t4", cwd: "/home/yusuke/project", profile: "subagent", task: "Find why the build fails", foreground: true }
 ```
 
 What differs between hosts are facts of the host, not code paths. `cwd`
@@ -150,8 +163,10 @@ defaults to Pi's cwd on this machine and to the login home on an SSH host,
 **never** the local checkout. Commands run in `$SHELL` here and POSIX `sh` on an
 SSH host. Pi metadata environment values are passed as `--env` arguments
 (visible in process listings, so never pass secrets that way); the local
-`PI_SESSION_FILE` path is not forwarded to SSH hosts. Remote subagents are
-unsupported.
+`PI_SESSION_FILE` path is not forwarded to SSH hosts. A subagent runs `pi`
+from the host's `PATH` with that host's Pi configuration; attaching to a remote
+subagent shows its raw JSONL stream, because the pretty printer
+(`PI_BABYSIT_VIEW_CMD`) is a script on this machine.
 
 The remote state root is separate from `~/.pi-babysit` so a pi-babysit GC
 running on that host never collects it, and manual sessions (in `~/.babysit`)
@@ -204,8 +219,8 @@ including reusable idle agents. Summary counts use `RUNNING` / `IDLE`; rows show
 and unknown-status indicators when applicable, and a colored one-line description.
 Older sessions fall back to their command or task. Rows truncate to terminal width
 with `…`. In fullscreen mode, click the single `⧉` icon at the right edge of a row
-to copy that session's shell-quoted `babysit log` command (for a local subagent,
-its log file path; see [Viewing a subagent transcript](#viewing-a-subagent-transcript)).
+to copy that session's shell-quoted `babysit log` command (for a subagent, the
+command piped into pi-tail; see [Viewing a subagent transcript](#viewing-a-subagent-transcript)).
 The command names the registry
 (`--dir`, plus `--host` for SSH hosts), without executing the command or changing
 the input buffer. The icon changes in place: `…` while copying, `✓` on success,
@@ -273,13 +288,13 @@ detection reads `agent_end.messages`.
 
 ### Viewing a subagent transcript
 
-The widget's copy icon on a local subagent row copies the subagent's log file
-path. The log is Pi's standard RPC event stream, so any Pi event viewer can
-read it, for example [pi-tail](https://github.com/yusukeshib/pi-tail), which
-renders it with Pi's own components:
+The widget's copy icon on a subagent row copies a command that streams the
+subagent's log into [pi-tail](https://github.com/yusukeshib/pi-tail), which
+renders Pi's standard RPC event stream with Pi's own components. It is the same
+on every host:
 
 ```sh
-pi-tail -f <copied output.log path>
+'babysit' [--host H] --dir D log -s ID --raw --follow | pi-tail
 ```
 
 ## Execution timeouts
@@ -388,7 +403,8 @@ because blindly rerunning an arbitrary command can duplicate side effects.
   scope check/wait to the CURRENT task, and appended log bytes are parsed
   incrementally, which keeps follow-up tasks efficient.
 
-Subagents load `self-reap.ts`, which exits an idle finished subagent after a
+Subagents run `self-reap.ts` (installed by pi-babysit in the worker when
+`PI_BABYSIT_SUBAGENT=1`), which exits an idle finished subagent after a
 grace window using the same parked-turn rule, so a subagent waiting on a long
 build is never false-killed. Callers can set `reapAfter: "5m"` on
 `babysit_run { description, profile: "subagent", task, reapAfter: "5m" }`. Omission uses

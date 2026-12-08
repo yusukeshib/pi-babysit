@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-test("widget icons copy log commands or subagent log paths without executing logs or touching the editor", () => {
+test("widget icons copy log commands without executing logs or touching the editor", () => {
 	const dir = mkdtempSync(path.join(tmpdir(), "pi copy ' test-"));
 	const root = path.join(dir, "session root");
 	const cli = path.join(dir, "babysit ' cli");
@@ -38,6 +38,8 @@ if(args[0]==='--version') console.log('babysit 0.15.1');
 else if(args.includes('run')) {const id=args[args.indexOf('--id')+1]; state.launched=[...(state.launched??[]),id]; fs.writeFileSync(file,JSON.stringify(state)); console.log(JSON.stringify({id}));}
 else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:${JSON.stringify(remoteId)},state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>{if(!args.includes('--host')) for(const id of JSON.parse(fs.readFileSync(file,'utf8')).launched??[]) emit({type:'changed',session:{id,state:'running'}}); emit({type:'synced',sync:JSON.parse(line).sync});}); await new Promise(r=>rl.on('close',r));}
 else if(args.includes('list')) console.log(JSON.stringify(args.includes('--host')?[{id:"worker'quoted",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]));
+else if(args.includes('log')&&args.includes('--json')) console.log(JSON.stringify({text:'',offset:0,done:false}));
+else if(args.includes('log')&&args.includes('--follow')) {}
 else if(args.includes('log')) console.log('selected log');
 else if(args.includes('screenshot')) console.log('selected screen');
 else process.exit(1);
@@ -59,8 +61,10 @@ let widget, widgetUpdates=0, editorEdits=0, notices=[], selected, renderRequests
 const ctx={hasUI:true,mode:'tui',cwd:${JSON.stringify(import.meta.dir)},ui:{setWidget:(_name,value)=>{widgetUpdates++;widget=typeof value==='function'?value({requestRender(){renderRequests++;}}):value;},setEditorText:()=>editorEdits++,notify:(text,kind)=>notices.push({text,kind}),theme:{fg:(_,s)=>s,bg:(_,s)=>s,bold:s=>s},select:async(_title,labels)=>labels.find(label=>label.includes(selected))},sessionManager:{getSessionId:()=> 'copy-test',getSessionFile:()=>undefined}};
 const refresh=async()=>{const result=await tools.get('babysit_run').execute('test',{description:'Refresh widget fixture',name:'fixture',command:'true',continueAfterStart:true},undefined,undefined,ctx);assert(!result.isError,JSON.stringify(result));};
 assert(!commands.has('babysit-log'));
+// Only a subagent's RPC event stream is read (for its progress); process logs never are.
+const logCalls=()=>read().calls.filter(c=>c.args.includes('log')&&!(c.args.includes('--raw')&&c.args[c.args.indexOf('-s')+1]===${JSON.stringify(agentId)}));
 await refresh();
-assert(!read().calls.some(c=>c.args.includes('log')),'refresh must not read logs');
+assert.equal(logCalls().length,0,'refresh must not read process logs');
 const click=async id=>{
  const lines=widget.render(200), y=lines.findIndex(line=>line.includes(id));
  assert(y>=0,id+' not in widget'); assert(/[⧉✓!]$/.test(lines[y]));
@@ -72,19 +76,21 @@ const click=async id=>{
 };
 for(const [id,expectedArgs,local] of [
  [${JSON.stringify(localId)},['--dir',${JSON.stringify(root)},'log','-s',${JSON.stringify(localId)}],false],
- [${JSON.stringify(agentId)},null,true],
+ [${JSON.stringify(agentId)},['--dir',${JSON.stringify(root)},'log','-s',${JSON.stringify(agentId)},'--raw','--follow'],true],
  [${JSON.stringify(remoteId)},['--host','user@server','--dir',"~/rd/it's",'log','-s',${JSON.stringify(remoteId)}],false],
 ]) {
- const previousLogCalls=read().calls.filter(c=>c.args.includes('log')).length, previousCopies=clipboard.length;
+ const previousLogCalls=logCalls().length, previousCopies=clipboard.length;
  await click(id);
  assert.equal(clipboard.length,previousCopies+1);
- assert.equal(read().calls.filter(c=>c.args.includes('log')).length,previousLogCalls,'copy must not execute logs');
+ assert.equal(logCalls().length,previousLogCalls,'copy must not execute logs');
  assert(widget.render(200).find(line=>line.includes(id)).endsWith('✓'),'successful copy must show a checkmark');
  const command=clipboard.at(-1);
- if(expectedArgs===null){
-  // Local subagents copy their log file path (Pi's RPC event stream).
-  assert.equal(command,${JSON.stringify(path.join(root, "sessions", agentId, "output.log"))});
-  assert(fs.existsSync(command),command);
+ if(id===${JSON.stringify(agentId)}){
+  // A subagent's raw RPC event stream is piped into pi-tail, on every host.
+  assert(command.endsWith(' --raw --follow | pi-tail'),command);
+  const result=spawnSync('sh',['-c',command.slice(0,-' | pi-tail'.length)],{encoding:'utf8'});
+  assert.equal(result.status,0,result.stderr);
+  const call=read().calls.at(-1); assert.deepEqual(call.args,expectedArgs);
   continue;
  }
  const result=spawnSync('sh',['-c',command],{encoding:'utf8'});
