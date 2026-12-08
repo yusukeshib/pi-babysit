@@ -53,7 +53,6 @@ import extension, {
 	processSessionEnvironment,
 	pruneTerminalSessionCache,
 	readableLaunchCommand,
-	readLogBytesFrom,
 	resolveKillConfirmation,
 	resolveProcessLifecycle,
 	resolveRunTimeout,
@@ -505,22 +504,6 @@ test("RPC response waits for a complete top-level response record", () => {
 	expect(pattern.test(partial)).toBe(false);
 	expect(pattern.test(complete)).toBe(true);
 	expect(pattern.test(withoutId)).toBe(true);
-});
-
-test("RPC response-window reads exclude historical log bytes", () => {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "pi-babysit-rpc-window-"));
-	try {
-		const file = path.join(dir, "output.log");
-		const prefix = "x".repeat(1_000_000);
-		const response = `${JSON.stringify({ type: "response", command: "prompt", success: false, error: "bad model" })}\n`;
-		writeFileSync(file, prefix + response);
-
-		const bytes = readLogBytesFrom(file, Buffer.byteLength(prefix));
-		expect(bytes.toString("utf8")).toBe(response);
-		expect(bytes.byteLength).toBe(Buffer.byteLength(response));
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
 });
 
 test("terminal subagent progress cache entries are pruned while running entries remain", () => {
@@ -1252,32 +1235,6 @@ test("mode-specific notification and budget parameters reject misuse", async () 
 	);
 	expect(conflictingProcessModes.isError).toBe(true);
 	expect(conflictingProcessModes.content[0]?.text).toContain("mutually exclusive");
-});
-
-test("long subagent messages fail before spawn when the read tool is unavailable", async () => {
-	const depthKey = "PI_BABYSIT_INTERNAL_SUBAGENT_DEPTH";
-	const maxDepthKey = "PI_BABYSIT_INTERNAL_SUBAGENT_MAX_DEPTH";
-	const previousDepth = process.env[depthKey];
-	const previousMaxDepth = process.env[maxDepthKey];
-	delete process.env[depthKey];
-	delete process.env[maxDepthKey];
-	try {
-		const result = await tools.get("babysit_run").execute(
-			"long-task-no-read",
-			{ description: "Check long task validation", profile: "subagent", task: "x".repeat(601), tools: ["grep"] },
-			undefined,
-			undefined,
-			ctx,
-		);
-		const text = result.content[0]?.text ?? "";
-		expect(result.isError).toBe(true);
-		expect(text).toContain("allowlist excludes `read`");
-	} finally {
-		if (previousDepth === undefined) delete process.env[depthKey];
-		else process.env[depthKey] = previousDepth;
-		if (previousMaxDepth === undefined) delete process.env[maxDepthKey];
-		else process.env[maxDepthKey] = previousMaxDepth;
-	}
 });
 
 test("multi-wait rejects duplicates and excessive fan-out before spawning waits", async () => {

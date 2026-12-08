@@ -31,7 +31,7 @@
  * Widget:       live counts (processes running · subagents working · idle)
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -48,6 +48,7 @@ import { Type, type TSchema } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents";
 import { RegistryChannel } from "./registry-channel";
+import installSelfReaper from "./self-reap";
 import {
 	ACTIVE_LEASE_PREFIX,
 	AUTOMATIC_GC_INTERVAL_MS,
@@ -280,6 +281,8 @@ function bs(
 			else env[name] = value;
 		}
 		env.BABYSIT_DIR = ROOT;
+		// The subagent marker belongs to this pi only, not to the sessions it starts.
+		delete env[SUBAGENT_ENV];
 		// Own a process group: remote commands run `ssh` as a grandchild that
 		// shares our pipes, so signalling only the CLI would leave the transport
 		// alive and `close` (and therefore cancellation) blocked on it.
@@ -889,13 +892,11 @@ export function sessionPreview(meta: Pick<Meta, "description" | "kind" | "task" 
 	return meta?.description?.trim() || (meta?.kind === "subagent" ? meta.task : meta?.command) || "";
 }
 /**
- * Raw Pi RPC event stream of a subagent. Subagents run only on this machine
- * (they need the local pi and temp files), and their structured events are
- * parsed incrementally from this file.
+ * How to read a session's output on any host: the babysit log command. A
+ * subagent's log is Pi's raw RPC event stream, so it is read with `--raw`.
  */
-const subagentLogFile = (id: string) => path.join(ROOT, "sessions", id, "output.log");
-/** How to read a session's output: the babysit command for processes on every host. */
-const logPath = (id: string) => (readMeta(id)?.kind === "subagent" ? subagentLogFile(id) : sessionCliCommand(id, "log"));
+const logPath = (id: string) =>
+	readMeta(id)?.kind === "subagent" ? `${sessionCliCommand(id, "log")} --raw` : sessionCliCommand(id, "log");
 
 // Every writeMeta creates + renames a file in the meta directory, which
 // changes the directory's mtime. Rescan the directory only when it changed;
@@ -1111,8 +1112,9 @@ export function shouldDeliverProcessCompletion(
 }
 
 export function shouldDeliverSubagentCompletion(meta: Meta | null): meta is Meta & { kind: "subagent" } {
-	if (meta?.kind !== "subagent") return false;
-	const offset = meta.promptOffset ?? 0;
+	// A subagent whose task was never accepted (a failed launch) has no result.
+	if (meta?.kind !== "subagent" || meta.promptOffset === undefined) return false;
+	const offset = meta.promptOffset;
 	return (
 		meta.usageReportedOffset !== offset &&
 		meta.subagentCollectedOffset !== offset &&
@@ -1260,35 +1262,30 @@ export function rpcResponsePattern(command: string): string {
 	return `(?m)^\\{(?:"id":"[^"\\n]*",)?"type":"response","command":"${escaped}"[^\\n]*\\}\\r?\\n`;
 }
 
-export function readLogBytesFrom(file: string, since: number): Buffer {
-	const size = fs.statSync(file).size;
-	const offset = Math.min(Math.max(0, since), size);
-	const length = size - offset;
-	const bytes = Buffer.allocUnsafe(length);
-	const fd = fs.openSync(file, "r");
-	let read = 0;
-	try {
-		while (read < length) {
-			const count = fs.readSync(fd, bytes, read, length - read, offset + read);
-			if (count === 0) break;
-			read += count;
-		}
-	} finally {
-		fs.closeSync(fd);
-	}
-	return bytes.subarray(0, read);
+/**
+ * Raw log bytes of a session from byte `since`, through babysit on the
+ * session's host. `end` is the log offset just past `bytes`.
+ */
+async function readLogFrom(id: string, since: number): Promise<{ bytes: Buffer; end: number; done: boolean }> {
+	const r = await bs(["log", "-s", id, "--since", String(Math.max(0, since)), "--raw", "--json"], {
+		unboundedStdout: true,
+	});
+	if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `babysit log failed (exit ${r.code})`);
+	const parsed = JSON.parse(r.stdout) as { text?: string; offset?: number; done?: boolean };
+	const bytes = Buffer.from(parsed.text ?? "", "utf8");
+	return { bytes, end: Number(parsed.offset ?? since + bytes.length), done: parsed.done === true };
 }
 
 const RPC_RESPONSE_WINDOW_MAX_BYTES = 1_000_000;
-function readLogWindowFrom(
-	file: string,
+/** The newest `maxBytes` of the log after `since`, with the window's start offset. */
+async function readLogWindowFrom(
+	id: string,
 	since: number,
 	maxBytes = RPC_RESPONSE_WINDOW_MAX_BYTES,
-): { bytes: Buffer; offset: number } {
-	const size = fs.statSync(file).size;
-	const requested = Math.min(Math.max(0, since), size);
-	const offset = Math.max(requested, size - maxBytes);
-	return { bytes: readLogBytesFrom(file, offset), offset };
+): Promise<{ bytes: Buffer; offset: number }> {
+	const { bytes, end } = await readLogFrom(id, since);
+	const kept = bytes.length > maxBytes ? bytes.subarray(bytes.length - maxBytes) : bytes;
+	return { bytes: kept, offset: end - kept.length };
 }
 
 async function rpcResponse(
@@ -1321,7 +1318,7 @@ async function rpcResponse(
 			try {
 				// Long-lived follow-up workers can have very large historical logs. Read
 				// only the response window rather than synchronously loading all history.
-				const window = readLogWindowFrom(subagentLogFile(id), since);
+				const window = await readLogWindowFrom(id, since);
 				structuredError = parseEvents(window.bytes.toString("utf8")).errorMsg ?? "";
 			} catch {
 				/* full log path below remains the diagnostic source */
@@ -1343,7 +1340,7 @@ async function rpcResponse(
 		};
 	}
 	try {
-		const window = readLogWindowFrom(subagentLogFile(id), since);
+		const window = await readLogWindowFrom(id, since);
 		return parseRpcResponseBytes(window.bytes, window.offset, command);
 	} catch (error) {
 		return { ok: false, error: `could not read ${command} response: ${String(error)}` };
@@ -2174,11 +2171,155 @@ export function buildSubagentExitDiagnostic(
 
 interface TaskProgressCache {
 	base: number;
+	/** Log offset just past the bytes fed to the parser. */
 	offset: number;
 	pending: Buffer;
 	progress: Progress;
+	/** A one-shot read has brought this cache to the log end at least once. */
+	caughtUp: boolean;
+	/** The session had finished when the cache last reached the log end. */
+	complete?: boolean;
+	/** In-flight one-shot read; the follower starts only after it finishes. */
+	reading?: Promise<void>;
+	/** Resident `babysit log --follow` stream that keeps the cache current. */
+	follower?: { child: ChildProcess; closed: Promise<void> };
 }
 const taskProgressCache = new Map<string, TaskProgressCache>();
+
+function feedTaskProgress(cached: TaskProgressCache, added: Buffer): void {
+	if (added.length === 0) return;
+	cached.offset += added.length;
+	const bytes = cached.pending.length ? Buffer.concat([cached.pending, added]) : added;
+	let start = 0;
+	for (let index = 0; index < bytes.length; index++) {
+		if (bytes[index] !== 0x0a) continue;
+		parseEventLine(cached.progress, bytes.subarray(start, index).toString("utf8"));
+		start = index + 1;
+	}
+	cached.pending = Buffer.from(bytes.subarray(start));
+}
+
+function stopProgressFollower(cached: TaskProgressCache): void {
+	const follower = cached.follower;
+	if (!follower) return;
+	cached.follower = undefined;
+	try {
+		if (follower.child.pid) process.kill(-follower.child.pid, "SIGTERM");
+	} catch {
+		follower.child.kill("SIGTERM");
+	}
+}
+
+function dropTaskProgress(id: string): void {
+	const cached = taskProgressCache.get(id);
+	if (cached) stopProgressFollower(cached);
+	taskProgressCache.delete(id);
+}
+
+function clearTaskProgress(): void {
+	for (const cached of taskProgressCache.values()) stopProgressFollower(cached);
+	taskProgressCache.clear();
+}
+
+/** `--host`/`--dir` arguments naming a tracked session's registry. */
+function sessionRegistryArgs(meta: Meta | null): string[] {
+	const host = meta?.host ?? LOCAL_HOST;
+	const dir = meta?.registryDir ?? (host === LOCAL_HOST ? ROOT : undefined);
+	return [...(host === LOCAL_HOST ? [] : ["--host", host]), ...(dir ? ["--dir", dir] : [])];
+}
+
+/**
+ * Stream the subagent's log from the cache offset with one resident
+ * `babysit [--host H] --dir D log --raw --follow --since N` (the same command
+ * on every host). babysit ends the stream after the session finishes and its
+ * final output is drained.
+ */
+function startProgressFollower(id: string, cached: TaskProgressCache): void {
+	const meta = readMeta(id);
+	const args = [...sessionRegistryArgs(meta), "log", "-s", id, "--raw", "--follow", "--since", String(cached.offset)];
+	const child = spawn(BABYSIT_BIN, args, {
+		env: { ...process.env, BABYSIT_DIR: ROOT },
+		detached: true,
+		stdio: ["ignore", "pipe", "ignore"],
+	});
+	const closed = new Promise<void>((resolve) => {
+		child.on("error", () => resolve());
+		child.on("close", () => resolve());
+	});
+	const follower = { child, closed };
+	cached.follower = follower;
+	child.stdout?.on("data", (chunk: Buffer) => {
+		if (cached.follower === follower && taskProgressCache.get(id) === cached) feedTaskProgress(cached, chunk);
+	});
+	void closed.then(() => {
+		if (cached.follower === follower) cached.follower = undefined;
+	});
+}
+
+/** Bring every subagent in a registry snapshot up to date (pollers). */
+async function syncTaskProgress(sessions: Array<{ id: string; state: string; transportError?: string }>): Promise<void> {
+	await Promise.all(
+		sessions
+			.filter((session) => !session.transportError && readMeta(session.id)?.kind === "subagent")
+			.map((session) => ensureTaskProgress(session.id, session.state)),
+	);
+}
+
+function taskProgressEntry(id: string): TaskProgressCache {
+	const base = readMeta(id)?.promptOffset ?? 0;
+	let cached = taskProgressCache.get(id);
+	if (!cached || cached.base !== base) {
+		if (cached) stopProgressFollower(cached);
+		cached = { base, offset: base, pending: Buffer.alloc(0), progress: emptyProgress(), caughtUp: false };
+		taskProgressCache.set(id, cached);
+	}
+	return cached;
+}
+
+/**
+ * Bring a subagent's parsed progress up to date. A one-shot read catches the
+ * cache up to the log end; while the session runs, a follower keeps streaming
+ * from there. For a finished session the follower's end is awaited and a final
+ * read confirms nothing is left, so the result is complete.
+ */
+async function ensureTaskProgress(id: string, state?: string, atLeast?: number): Promise<void> {
+	const cached = taskProgressEntry(id);
+	const finished = state !== undefined && state !== "running";
+	if (cached.complete) return;
+	if (cached.follower) {
+		if (!finished) {
+			// A caller that knows a log offset (an RPC response) waits until the
+			// stream has delivered everything before it.
+			const deadline = Date.now() + 5_000;
+			while (atLeast !== undefined && cached.offset < atLeast && cached.follower && Date.now() < deadline) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			if (atLeast === undefined || cached.offset >= atLeast || taskProgressCache.get(id) !== cached) return;
+			stopProgressFollower(cached);
+			return ensureTaskProgress(id, state, atLeast);
+		}
+		await Promise.race([cached.follower.closed, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+		stopProgressFollower(cached);
+	}
+	if (!cached.reading) {
+		cached.reading = (async () => {
+			try {
+				const read = await readLogFrom(id, cached.offset);
+				if (taskProgressCache.get(id) !== cached || cached.follower) return;
+				feedTaskProgress(cached, read.bytes);
+				cached.offset = read.end;
+				cached.caughtUp = true;
+				cached.complete = read.done;
+				if (!read.done && !finished) startProgressFollower(id, cached);
+			} catch {
+				/* the next observation retries */
+			} finally {
+				cached.reading = undefined;
+			}
+		})();
+	}
+	await cached.reading;
+}
 
 /**
  * Drop cached state for sessions that are no longer running, except `keep`
@@ -2188,6 +2329,7 @@ export function pruneTerminalSessionCache<T>(
 	cache: Map<string, T>,
 	sessions: Array<{ id: string; state: string }>,
 	keep: ReadonlySet<string> = new Set(),
+	onRemove?: (entry: T) => void,
 ): number {
 	const running = new Set(
 		sessions.filter((session) => session.state === "running").map((session) => session.id),
@@ -2195,47 +2337,21 @@ export function pruneTerminalSessionCache<T>(
 	let removed = 0;
 	for (const id of cache.keys()) {
 		if (running.has(id) || keep.has(id)) continue;
+		onRemove?.(cache.get(id) as T);
 		cache.delete(id);
 		removed++;
 	}
 	return removed;
 }
 
-/** Parse only bytes appended since the previous observation of this task. */
+/**
+ * Parsed progress of the subagent's current task as observed so far. Async
+ * callers bring it up to date with ensureTaskProgress first; this read only
+ * starts that catch-up when nothing has been observed yet.
+ */
 function taskProgressOf(id: string): { progress: Progress; offset: number } {
-	const base = readMeta(id)?.promptOffset ?? 0;
-	const file = subagentLogFile(id);
-	const size = fs.statSync(file).size;
-	let cached = taskProgressCache.get(id);
-	if (!cached || cached.base !== base || size < cached.offset) {
-		cached = { base, offset: base, pending: Buffer.alloc(0), progress: emptyProgress() };
-		taskProgressCache.set(id, cached);
-	}
-	if (size > cached.offset) {
-		const added = Buffer.allocUnsafe(size - cached.offset);
-		const fd = fs.openSync(file, "r");
-		let read = 0;
-		try {
-			while (read < added.length) {
-				const count = fs.readSync(fd, added, read, added.length - read, cached.offset + read);
-				if (count === 0) break;
-				read += count;
-			}
-		} finally {
-			fs.closeSync(fd);
-		}
-		cached.offset += read;
-		const bytes = cached.pending.length
-			? Buffer.concat([cached.pending, added.subarray(0, read)])
-			: added.subarray(0, read);
-		let start = 0;
-		for (let index = 0; index < bytes.length; index++) {
-			if (bytes[index] !== 0x0a) continue;
-			parseEventLine(cached.progress, bytes.subarray(start, index).toString("utf8"));
-			start = index + 1;
-		}
-		cached.pending = Buffer.from(bytes.subarray(start));
-	}
+	const cached = taskProgressEntry(id);
+	if (!cached.caughtUp && !cached.reading) void ensureTaskProgress(id);
 	updateProgressState(cached.progress);
 	const currentMeta = readMeta(id);
 	if (currentMeta?.budgetKilled && currentMeta.budgetReason) {
@@ -2432,47 +2548,15 @@ function commandFor(host: string, registryDir: string, command: string, id: stri
 // spawning — kind=subagent
 // ---------------------------------------------------------------------------
 
-function writePromptTempFile(agentName: string, prompt: string): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-babysit-"));
-	const safe = agentName.replace(/[^\w.-]+/g, "_");
-	const file = path.join(dir, `prompt-${safe}.md`);
-	fs.writeFileSync(file, prompt, "utf-8");
-	return file;
-}
+// RPC commands reach the subagent through its PTY (`babysit send`). A PTY in
+// canonical mode truncates long input lines (macOS drops them, Linux keeps
+// 4095 bytes), which would mangle a long task's JSON. The launch wrapper turns
+// canonical mode and echo off before exec'ing pi, so a task or steering
+// message of any length travels inline, with no temporary files, on every host.
+export const SUBAGENT_TTY_WRAPPER = 'stty -icanon -echo 2>/dev/null; exec "$0" "$@"';
 
-// RPC messages are injected into the subagent's PTY stdin via `babysit send`.
-// A PTY input queue is tiny (~1KB canonical limit on macOS), so long messages
-// get truncated/dropped, mangling the RPC JSON and silently breaking spawn.
-// Anything over this budget is written to a file instead, and only a short
-// "read this file" instruction travels through the PTY.
-const PTY_SAFE_MESSAGE_BYTES = 600;
-const messageNeedsReadTool = (text: string): boolean =>
-	Buffer.byteLength(text, "utf-8") > PTY_SAFE_MESSAGE_BYTES;
-
-interface DeliverableMessage {
-	message: string;
-	tempDir?: string;
-}
-
-function deliverableMessage(kind: "task" | "steering message", text: string): DeliverableMessage {
-	if (!messageNeedsReadTool(text)) return { message: text };
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-babysit-msg-"));
-	const file = path.join(dir, "message.md");
-	fs.writeFileSync(file, text, "utf-8");
-	return {
-		message: `Your full ${kind} is in the file ${file} — read it with the Read tool FIRST, then carry it out exactly as written.`,
-		tempDir: dir,
-	};
-}
-
-function discardDelivery(delivery: DeliverableMessage): void {
-	if (!delivery.tempDir) return;
-	try {
-		fs.rmSync(delivery.tempDir, { recursive: true, force: true });
-	} catch {
-		/* best-effort */
-	}
-}
+/** Marks a pi started as a subagent, so its own pi-babysit installs the self-reaper. */
+export const SUBAGENT_ENV = "PI_BABYSIT_SUBAGENT";
 
 interface SubagentOpts {
 	description: string;
@@ -2481,7 +2565,9 @@ interface SubagentOpts {
 	task: string;
 	model?: string;
 	tools?: string[];
-	cwd: string;
+	/** Working directory; undefined means the host's default (the login home on SSH hosts). */
+	cwd?: string;
+	host?: string;
 	depth: number;
 	maxDepth: number;
 	budget?: SubagentBudget;
@@ -2501,6 +2587,10 @@ async function spawnSubagent(
 		(!/^\d+(ms|s|m|h)?$/.test(reapAfter) || !Number.isFinite(parseDurMs(reapAfter)))) {
 		return { error: "Invalid reapAfter: use a duration such as 30s or 5m, or none/off/0 to disable." };
 	}
+	validateProcessHost(opts.host);
+	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
+	const remote = host !== LOCAL_HOST;
+	const registryDir = remote ? remoteRegistryDir(ROOT) : ROOT;
 	// Long-lived RPC worker: the task is NOT passed as argv — it is injected
 	// below as an RPC `prompt` command, whose response we validate so spawn
 	// failures (bad model, missing API key) are loud instead of a silent exit=1.
@@ -2508,13 +2598,6 @@ async function spawnSubagent(
 	const model = opts.model ?? opts.agent?.model;
 	if (model) piArgs.push("--model", model);
 	const tools = opts.tools ?? opts.agent?.tools;
-	if (messageNeedsReadTool(opts.task) && tools?.length && !tools.includes("read")) {
-		return {
-			error:
-				"This task exceeds the PTY-safe inline limit and must be delivered through a file, " +
-				"but the subagent tool allowlist excludes `read`. Add `read` or shorten the task.",
-		};
-	}
 	if (tools && tools.length > 0) piArgs.push("--tools", tools.join(","));
 	piArgs.push(
 		"--append-system-prompt",
@@ -2525,24 +2608,7 @@ async function spawnSubagent(
 			!tools || tools.includes("babysit_run"),
 		),
 	);
-	let promptTempFile: string | undefined;
-	if (opts.agent?.systemPrompt?.trim()) {
-		promptTempFile = writePromptTempFile(opts.agent.name, opts.agent.systemPrompt);
-		piArgs.push("--append-system-prompt", promptTempFile);
-	}
-	const cleanupPromptTemp = () => {
-		if (!promptTempFile) return;
-		try {
-			fs.rmSync(path.dirname(promptTempFile), { recursive: true, force: true });
-		} catch {
-			/* best-effort */
-		}
-		promptTempFile = undefined;
-	};
-	// Self-reaper: a finished subagent exits after a short idle grace instead of
-	// lingering until the absolute --timeout. Cancelled by a follow-up task, and
-	// it never reaps a turn parked on a process-exit notification. See self-reap.ts.
-	piArgs.push("--extension", path.join(EXT_DIR, "self-reap.ts"));
+	if (opts.agent?.systemPrompt?.trim()) piArgs.push("--append-system-prompt", opts.agent.systemPrompt);
 
 	// A real PTY is used (NOT --no-tty): it lets a human `attach` and fully
 	// take over the subagent.
@@ -2555,45 +2621,42 @@ async function spawnSubagent(
 		"--timeout",
 		opts.timeout,
 	];
-	// Pretty-print the JSONL stream for humans who `attach`. The log is Pi's
-	// RPC event stream as-is.
-	if (VIEW_CMD.trim()) bsArgs.push("--view-cmd", VIEW_CMD);
+	// Pretty-print the JSONL stream for humans who `attach`. The viewer is a
+	// script on this machine, so an attach to an SSH host shows the raw stream.
+	if (!remote && VIEW_CMD.trim()) bsArgs.push("--view-cmd", VIEW_CMD);
 	if (opts.idleTimeout && opts.idleTimeout !== "none") {
 		bsArgs.push("--idle-timeout", opts.idleTimeout);
 	}
 	const id = await reserveUniqueSessionId(opts.name);
-	bsArgs.push("--id", id, "--cwd", opts.cwd);
+	bsArgs.push("--id", id);
+	if (opts.cwd !== undefined) bsArgs.push("--cwd", opts.cwd);
 	pushEnvArgs(bsArgs, {
 		PI_BABYSIT_REAP_AFTER: reapAfter,
+		[SUBAGENT_ENV]: "1",
 		[SUBAGENT_DEPTH_ENV]: String(opts.depth),
 		[SUBAGENT_MAX_DEPTH_ENV]: String(opts.maxDepth),
-	}, false);
-	bsArgs.push(
-		"--",
-		PI_BIN,
-		...piArgs,
-	);
-	const launchCommand = bsArgs.slice(bsArgs.indexOf("--") + 1).join(" ");
+	}, remote);
+	// The pi binary is a fact of the host: PI_BIN here, `pi` on its PATH elsewhere.
+	const piBin = remote ? "pi" : PI_BIN;
+	bsArgs.push("--", "sh", "-c", SUBAGENT_TTY_WRAPPER, piBin, ...piArgs);
+	const launchCommand = [piBin, ...piArgs].join(" ");
 
-	// Subagents run on this machine only (they need the local pi and temp
-	// files); their status still comes from the registry like every session.
 	let launched: Awaited<ReturnType<typeof launchRegisteredSession>>;
 	try {
-		launched = await launchRegisteredSession(LOCAL_HOST, ROOT, id, bsArgs);
+		launched = await launchRegisteredSession(host, registryDir, id, bsArgs);
 	} finally {
 		reservedSessionIds.delete(id);
 	}
-	if ("error" in launched) {
-		cleanupPromptTemp();
-		return launched;
-	}
+	if ("error" in launched) return launched;
 
-	// Stamp the kind IMMEDIATELY (with notified:true) so that if validation
-	// below fails and we kill the session, the exit poller does NOT mistake it
-	// for an un-notified process and fire a spurious process-end notification.
-	// The success path overwrites this with the full task meta.
-	writeMeta(id, {
+	// Stamp the kind and registry IMMEDIATELY (with notified:true) so that if
+	// validation below fails and we kill the session, the exit poller does NOT
+	// mistake it for an un-notified process and fire a spurious process-end
+	// notification. The success path overwrites this with the full task meta.
+	const identity: Meta = {
 		kind: "subagent",
+		...(remote ? { host } : {}),
+		registryDir,
 		name: opts.name ?? id,
 		description: opts.description,
 		task: opts.task,
@@ -2603,28 +2666,40 @@ async function spawnSubagent(
 		maxDepth: opts.maxDepth,
 		budget: opts.budget,
 		reapAfter,
-	});
+		timeoutMs: parseDurMs(opts.timeout) ?? undefined,
+	};
+	if (!writeMeta(id, identity)) {
+		const killed = await bs(["kill", "-s", id, "--json"], { host, registryDir });
+		return { error: `Cannot persist the identity of the subagent started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
+	}
 
-	// Wait for pi to boot (first JSON event in the log), then inject the task.
-	// Pi has loaded --append-system-prompt before emitting that event, so the
-	// anonymous prompt file can be removed immediately instead of leaking.
-	const boot = await bs(["expect", "-s", id, "--timeout", "30s", '\\{"type"']);
-	cleanupPromptTemp();
-	if (boot.code !== 0) {
+	// Wait until pi answers an RPC command, then inject the task. Pi emits no
+	// event of its own before its first command, so readiness is a response. The
+	// same response reports the RESOLVED model (a fuzzy pattern may match
+	// something unexpected; null means nothing resolved at all).
+	const gs = await sendRpc(id, { type: "get_state" });
+	if ("error" in gs) {
+		await bs(["kill", "-s", id]);
+		return { error: `could not reach subagent ${id}: ${gs.error}` };
+	}
+	const ready = await rpcResponse(id, gs.offset, "get_state", "30s");
+	if (!ready.ok) {
+		await bs(["kill", "-s", id]);
+		return { error: `subagent ${id} did not start: ${ready.error}` };
+	}
+	const stateModel = (ready.data as { model?: { id?: string } | null } | undefined)?.model;
+	if (stateModel === null) {
 		await bs(["kill", "-s", id]);
 		return {
-			error: boot.code === 124
-				? `subagent ${id} did not emit an RPC startup event within 30s`
-				: boot.stderr || `subagent ${id} startup probe failed (code ${boot.code})`,
+			error: `subagent ${id} has no usable model${opts.model ? ` (requested "${opts.model}")` : ""} — check the model name with \`pi --list-models\`${remote ? ` on ${host}` : ""}.`,
 		};
 	}
-	const delivery = deliverableMessage("task", opts.task);
+	const resolvedModel = stateModel?.id;
 	const sent = await sendRpc(id, {
 		type: "prompt",
-		message: `Task: ${delivery.message}`,
+		message: `Task: ${opts.task}`,
 	});
 	if ("error" in sent) {
-		discardDelivery(delivery);
 		await bs(["kill", "-s", id]);
 		return { error: `could not send task to subagent ${id}: ${sent.error}` };
 	}
@@ -2632,7 +2707,6 @@ async function spawnSubagent(
 	// and similar config errors surface — fail the spawn loudly).
 	const resp = await rpcResponse(id, sent.offset, "prompt", "60s");
 	if (!resp.ok) {
-		discardDelivery(delivery);
 		await bs(["kill", "-s", id]);
 		return { error: `subagent ${id} rejected the task: ${resp.error}` };
 	}
@@ -2652,10 +2726,9 @@ async function spawnSubagent(
 	]);
 	if (startupProbe.code === 0) {
 		try {
-			const window = readLogWindowFrom(subagentLogFile(id), resp.offset);
+			const window = await readLogWindowFrom(id, resp.offset);
 			const initialProgress = parseEvents(window.bytes.toString("utf8"));
 			if (initialProgress.errorMsg && initialProgress.modelCalls === 0) {
-				discardDelivery(delivery);
 				await bs(["kill", "-s", id]);
 				return { error: `subagent ${id} failed before its first model response: ${initialProgress.errorMsg}` };
 			}
@@ -2663,42 +2736,13 @@ async function spawnSubagent(
 			/* normal startup continues; the full stream remains available to check/wait */
 		}
 	}
-	// Report the RESOLVED model (a fuzzy pattern may match something unexpected;
-	// null means nothing resolved at all).
-	let resolvedModel: string | undefined;
-	const gs = await sendRpc(id, { type: "get_state" });
-	if (!("error" in gs)) {
-		const st = await rpcResponse(id, gs.offset, "get_state", "15s");
-		if (st.ok && st.data) {
-			const m = (st.data as { model?: { id?: string } | null }).model;
-			if (m === null) {
-				discardDelivery(delivery);
-				await bs(["kill", "-s", id]);
-				return {
-					error: `subagent ${id} has no usable model${opts.model ? ` (requested "${opts.model}")` : ""} — check the model name with \`pi --list-models\`.`,
-				};
-			}
-			resolvedModel = m?.id;
-		}
-	}
-
 	writeMeta(id, {
-		kind: "subagent",
-		name: opts.name ?? id,
-		description: opts.description,
-		task: opts.task,
-		launchCommand,
+		...identity,
+		notified: undefined,
 		promptOffset: resp.offset,
 		model: resolvedModel,
 		tools,
-		messageTempDirs: delivery.tempDir
-			? [{ dir: delivery.tempDir, afterAgentEnd: 1 }]
-			: undefined,
-		cwd: path.resolve(opts.cwd),
-		depth: opts.depth,
-		maxDepth: opts.maxDepth,
-		budget: opts.budget,
-		reapAfter,
+		cwd: opts.cwd === undefined ? undefined : remote ? opts.cwd : path.resolve(opts.cwd),
 		startedAt: Date.now(),
 	});
 	return { id, model: resolvedModel };
@@ -2877,12 +2921,12 @@ function sessionCliCommand(id: string, command: "log" | "attach"): string {
 }
 
 /**
- * Text copied by the widget icon: a local subagent's log file path (Pi's RPC
- * event stream, e.g. for `pi-tail -f`); everything else gets its log command.
+ * Text copied by the widget icon: the log command for every session on every
+ * host. A subagent's raw RPC event stream is piped into pi-tail to render it.
  */
 export function widgetCopyCommand(id: string): string {
 	const meta = readMeta(id);
-	if (meta?.kind === "subagent" && !meta.host) return logPath(id);
+	if (meta?.kind === "subagent") return `${sessionCliCommand(id, "log")} --raw --follow | pi-tail`;
 	return sessionCliCommand(id, "log");
 }
 
@@ -3057,6 +3101,8 @@ async function waitForTask(
 	const t0 = Date.now();
 
 	for (;;) {
+		const st = await statusOf(id);
+		await ensureTaskProgress(id, st?.state);
 		let observed: { progress: Progress; offset: number };
 		try {
 			observed = taskProgressOf(id);
@@ -3064,7 +3110,6 @@ async function waitForTask(
 			observed = { progress: emptyProgress(), offset: readMeta(id)?.promptOffset ?? 0 };
 		}
 		const { progress: prog } = observed;
-		const st = await statusOf(id);
 
 		const stats =
 			`turns=${prog.turns} calls=${prog.modelCalls} tools=${prog.toolCallCount}` +
@@ -3620,6 +3665,9 @@ export function resolveSubagentSendMode(
 // ---------------------------------------------------------------------------
 
 export default function (pi: ExtensionAPI) {
+	// A subagent's own pi-babysit installs the self-reaper (on every host), so
+	// launching one needs no extension path from the parent's machine.
+	if (process.env[SUBAGENT_ENV] === "1") installSelfReaper(pi);
 	let pollTimer: ReturnType<typeof setInterval> | undefined;
 	let pollNeeded = true;
 	// Earliest time the poller should run again when every pending session is a
@@ -4095,7 +4143,7 @@ export default function (pi: ExtensionAPI) {
 				);
 			}
 		}
-		taskProgressCache.clear();
+		clearTaskProgress();
 		settledSessionIds.clear();
 		closeRegistryChannels();
 		hostBackoff.clear();
@@ -4168,6 +4216,7 @@ export default function (pi: ExtensionAPI) {
 				(session) =>
 					session.state === "running" || session.transportError || !settledSessionIds.has(session.id),
 			);
+			await syncTaskProgress(snapshot);
 			await enforceSubagentBudgets(snapshot);
 			await Promise.all([
 				notifyEndedProcesses(ctx, snapshot),
@@ -4182,7 +4231,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			// Keep parsed progress for finished subagents whose result is still
 			// pending; otherwise each tick would re-parse their whole log.
-			pruneTerminalSessionCache(taskProgressCache, snapshot, pendingTerminal);
+			pruneTerminalSessionCache(taskProgressCache, snapshot, pendingTerminal, stopProgressFollower);
 			if (generation !== pollGeneration) return;
 			pollNeeded = shouldKeepPolling(snapshot, readMeta);
 			pollDeferredUntilMs = pollNeeded ? pollDeferredUntil(snapshot, readMeta, hostBackoffUntil) : 0;
@@ -4209,6 +4258,7 @@ export default function (pi: ExtensionAPI) {
 		if (shouldTerminateSessionsOnShutdown(event?.reason)) {
 			await terminateRunningSessions();
 		}
+		clearTaskProgress();
 		closeRegistryChannels();
 		releaseRootLease(rootLeasePath);
 		rootLeasePath = undefined;
@@ -4279,8 +4329,8 @@ export default function (pi: ExtensionAPI) {
 		},
 		parameters: Type.Object({
 			description: descriptionSchema,
-			host: Type.Optional(Type.String({ description: "Process SSH destination/config alias (default local). Remote subagents are unsupported." })),
-			cwd: Type.Optional(Type.String({ description: "Process working directory. Remote default is login home; never inferred from local cwd." })),
+			host: Type.Optional(Type.String({ description: "SSH destination/config alias for a process or subagent (default local). A remote subagent runs the host's own pi." })),
+			cwd: Type.Optional(Type.String({ description: "Working directory for a process or subagent. Remote default is login home; never inferred from local cwd." })),
 			command: Type.Optional(
 				Type.String({
 					description: "Shell command to run (process mode). Mutually exclusive with profile/task.",
@@ -4416,7 +4466,6 @@ export default function (pi: ExtensionAPI) {
 			await requireBabysit();
 			validateProcessHost(params.host);
 			const host = params.host && params.host !== "local" ? params.host : undefined;
-			if (isSubagent && (params.cwd !== undefined || host)) throw new Error("host/cwd are process-only options; remote subagents are not supported.");
 				if (isSubagent && !params.task) {
 				return {
 					content: [{ type: "text", text: "profile 'subagent' requires `task`." }],
@@ -4677,7 +4726,9 @@ export default function (pi: ExtensionAPI) {
 				task: params.task as string,
 				model: params.model,
 				tools: params.tools,
-				cwd: ctx.cwd,
+				// Like processes: Pi's cwd here, the login home on SSH hosts.
+				cwd: params.cwd ?? (host ? undefined : ctx.cwd),
+				host,
 				depth: subagentNesting.childDepth,
 				maxDepth: subagentNesting.maxDepth,
 				budget:
@@ -4996,12 +5047,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// --- subagent: analyze only bytes appended for the current task ---
+			await ensureTaskProgress(params.id, st.state);
 			const prog = taskProgressOf(params.id).progress;
 			const nTools = Math.min(Math.max(1, params.tools ?? 8), 50);
 			const recent = prog.toolCalls.slice(-nTools);
 
 			const parts: string[] = [];
-			let header = `[subagent] state=${st.state}`;
+			let header = `[subagent${meta.host ? ` host=${meta.host}` : ""}] state=${st.state}`;
 			if (meta.depth != null) header += ` depth=${meta.depth}/${meta.maxDepth ?? "?"}`;
 			if (st.state === "running") {
 				const el = elapsedOf(params.id);
@@ -5018,6 +5070,7 @@ export default function (pi: ExtensionAPI) {
 			if (prog.modelCalls > 0) header += ` usage=${prog.usageTokens} $${prog.cost.toFixed(4)}`;
 			if (st.note) header += ` ⚑ ${st.note}`;
 			if (meta.description) header += `\ndescription: ${escapeCommandForDisplay(meta.description)}`;
+			header += `\nlog: ${logPath(params.id)}`;
 			parts.push(header);
 
 			if (prog.errorMsg) parts.push(`⚠ error: ${clip(prog.errorMsg, ANSWER_MAX_BYTES)}`);
@@ -5042,7 +5095,7 @@ export default function (pi: ExtensionAPI) {
 
 			return {
 				content: [{ type: "text", text: clip(parts.join("\n"), checkMaxBytes) }],
-				details: { status: st, progress: prog, kind: "subagent" },
+				details: { status: st, progress: prog, kind: "subagent", logPath: logPath(params.id) },
 			};
 		},
 	});
@@ -5161,18 +5214,6 @@ export default function (pi: ExtensionAPI) {
 					details: {},
 				};
 			}
-			if (messageNeedsReadTool(params.text) && meta.tools?.length && !meta.tools.includes("read")) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "This message is too large for PTY-safe inline delivery, but the subagent cannot read the required temporary file. Add `read` to its tool allowlist or shorten the message.",
-						},
-					],
-					isError: true,
-					details: {},
-				};
-			}
 			let mode = params.mode ?? "auto";
 			if (mode === "auto" || mode === "task") {
 				// A prompt sent while the current run is streaming can queue behind that
@@ -5181,10 +5222,15 @@ export default function (pi: ExtensionAPI) {
 				// steering when state is unknown, while an explicit task fails closed.
 				const gs = await sendRpc(params.id, { type: "get_state" });
 				let streaming: boolean | undefined;
+				let stateOffset: number | undefined;
 				if (!("error" in gs)) {
 					const r = await rpcResponse(params.id, gs.offset, "get_state", "10s");
-					if (r.ok) streaming = Boolean((r.data as { isStreaming?: boolean })?.isStreaming);
+					if (r.ok) {
+						streaming = Boolean((r.data as { isStreaming?: boolean })?.isStreaming);
+						stateOffset = r.offset;
+					}
 				}
+				await ensureTaskProgress(params.id, "running", stateOffset);
 				let currentTaskDone: boolean | undefined;
 				try {
 					currentTaskDone = taskProgressOf(params.id).progress.done;
@@ -5208,27 +5254,12 @@ export default function (pi: ExtensionAPI) {
 				}
 				mode = resolved.mode;
 			}
-			const deliveryCleanupAfter =
-				mode === "steer"
-					? (() => {
-							try {
-								return taskProgressOf(params.id).progress.agentEnds + 1;
-							} catch {
-								return 1;
-							}
-						})()
-					: 1;
-			const delivery = deliverableMessage(
-				mode === "steer" ? "steering message" : "task",
-				params.text,
-			);
 			const cmd =
 				mode === "steer"
-					? { type: "steer", message: delivery.message }
-					: { type: "prompt", message: delivery.message };
+					? { type: "steer", message: params.text }
+					: { type: "prompt", message: params.text };
 			const sent = await sendRpc(params.id, cmd);
 			if ("error" in sent) {
-				discardDelivery(delivery);
 				return {
 					content: [{ type: "text", text: sent.error }],
 					isError: true,
@@ -5237,7 +5268,6 @@ export default function (pi: ExtensionAPI) {
 			}
 			const resp = await rpcResponse(params.id, sent.offset, cmd.type, "15s");
 			if (!resp.ok) {
-				discardDelivery(delivery);
 				return {
 					content: [{ type: "text", text: `${cmd.type} was not accepted: ${resp.error}` }],
 					isError: true,
@@ -5248,6 +5278,9 @@ export default function (pi: ExtensionAPI) {
 				// New task → new bookkeeping window, so check/wait track THIS task.
 				writeMeta(params.id, {
 					kind: "subagent",
+					host: meta?.host,
+					registryDir: meta?.registryDir,
+					timeoutMs: meta?.timeoutMs,
 					name: meta?.name,
 					description: meta?.description,
 					launchCommand: meta?.launchCommand,
@@ -5260,9 +5293,6 @@ export default function (pi: ExtensionAPI) {
 					promptOffset: resp.offset,
 					model: meta?.model,
 					tools: meta?.tools,
-					messageTempDirs: delivery.tempDir
-						? [{ dir: delivery.tempDir, afterAgentEnd: deliveryCleanupAfter }]
-						: undefined,
 					depth: meta?.depth,
 					maxDepth: meta?.maxDepth,
 					budget: meta?.budget,
@@ -5273,14 +5303,6 @@ export default function (pi: ExtensionAPI) {
 					budgetReason: undefined,
 					budgetKilled: undefined,
 					usageReportedOffset: undefined,
-				});
-			} else if (delivery.tempDir && meta) {
-				writeMeta(params.id, {
-					...meta,
-					messageTempDirs: [
-						...(meta.messageTempDirs ?? []),
-						{ dir: delivery.tempDir, afterAgentEnd: deliveryCleanupAfter },
-					],
 				});
 			}
 			return {
@@ -5672,6 +5694,7 @@ export default function (pi: ExtensionAPI) {
 			// Inline snapshot (running) or summary (finished) — no tmux window.
 			if (kind === "subagent") {
 				// Parse the RPC event stream and show the final answer, not raw JSONL.
+				await ensureTaskProgress(picked.id, picked.state);
 				const prog = taskProgressOf(picked.id).progress;
 				const stats =
 					`turns=${prog.turns} calls=${prog.modelCalls} tools=${prog.toolCallCount}` +
