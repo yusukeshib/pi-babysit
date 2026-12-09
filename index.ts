@@ -877,6 +877,10 @@ interface Meta {
 	budgetExceededAt?: number;
 	budgetReason?: string;
 	budgetKilled?: boolean;
+	/** Subagent stop time (epoch ms on this machine): launch plus `timeoutMs`; absent when unbounded. */
+	deadlineAt?: number;
+	/** This task's time-limit warning was accepted, or its prompt already started inside the warning window. */
+	timeWarnedAt?: number;
 	/** Prompt offset whose nested usage has already been charged to the parent session. */
 	usageReportedOffset?: number;
 	/** Prompt offset explicitly collected by foreground mode or babysit_wait. */
@@ -1993,6 +1997,56 @@ export function subagentBudgetAction(
 		: { action: "none", reason };
 }
 
+/** Fraction of a subagent's timeout after which it is steered to wrap up. */
+const SUBAGENT_TIME_WARNING_RATIO = 0.8;
+
+function isoSeconds(ms: number): string {
+	return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** A subagent's stop time; metadata from older versions falls back to startedAt. */
+export function subagentDeadline(
+	meta: Pick<Meta, "deadlineAt" | "startedAt" | "timeoutMs">,
+): number | undefined {
+	if (meta.deadlineAt !== undefined) return meta.deadlineAt;
+	return meta.startedAt !== undefined && meta.timeoutMs !== undefined
+		? meta.startedAt + meta.timeoutMs
+		: undefined;
+}
+
+// Appended to every subagent task. The worker cannot see babysit's absolute
+// timeout otherwise, so it could start work it cannot finish or stop early.
+export function subagentTimeNote(
+	deadlineAt: number | undefined,
+	timeoutMs: number | undefined,
+	now: number,
+): string | null {
+	if (deadlineAt === undefined || timeoutMs === undefined) return null;
+	return [
+		`Time limit: this worker is stopped at ${isoSeconds(deadlineAt)} (its ${fmtDuration(timeoutMs)} timeout);`,
+		`about ${fmtDuration(deadlineAt - now)} remain now.`,
+		"Use the time the task needs, but give your final answer before then: unfinished work is lost when the worker stops.",
+		"`date -u` shows the current time.",
+	].join(" ");
+}
+
+export function subagentTimeWarningDue(
+	deadlineAt: number | undefined,
+	timeoutMs: number | undefined,
+	now: number,
+	ratio = SUBAGENT_TIME_WARNING_RATIO,
+): boolean {
+	if (deadlineAt === undefined || timeoutMs === undefined || timeoutMs <= 0) return false;
+	return now >= deadlineAt - timeoutMs * (1 - ratio) && now < deadlineAt;
+}
+
+export function subagentTimeWarning(deadlineAt: number, now: number): string {
+	return (
+		`Time check: about ${fmtDuration(deadlineAt - now)} remain before this worker is stopped at ${isoSeconds(deadlineAt)}. ` +
+		"Finish now, or give your final answer and state what remains unfinished."
+	);
+}
+
 function updateProgressState(progress: Progress): Progress {
 	progress.running = progress.agentStarts > progress.agentEnds;
 	progress.waitingOnProcess =
@@ -2636,6 +2690,10 @@ async function spawnSubagent(
 	}
 	const id = await reserveUniqueSessionId(opts.name);
 	bsArgs.push("--id", id);
+	// babysit starts the absolute timeout when it launches the worker, so measure
+	// the deadline from just before launch; it errs early, never late.
+	const timeoutMs = parseDurMs(opts.timeout) ?? undefined;
+	const deadlineAt = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
 	if (opts.cwd !== undefined) bsArgs.push("--cwd", opts.cwd);
 	pushEnvArgs(bsArgs, {
 		PI_BABYSIT_REAP_AFTER: reapAfter,
@@ -2673,7 +2731,8 @@ async function spawnSubagent(
 		maxDepth: opts.maxDepth,
 		budget: opts.budget,
 		reapAfter,
-		timeoutMs: parseDurMs(opts.timeout) ?? undefined,
+		timeoutMs,
+		deadlineAt,
 	};
 	if (!writeMeta(id, identity)) {
 		const killed = await bs(["kill", "-s", id, "--json"], { host, registryDir });
@@ -2702,9 +2761,10 @@ async function spawnSubagent(
 		};
 	}
 	const resolvedModel = stateModel?.id;
+	const timeNote = subagentTimeNote(deadlineAt, timeoutMs, Date.now());
 	const sent = await sendRpc(id, {
 		type: "prompt",
-		message: `Task: ${opts.task}`,
+		message: timeNote ? `Task: ${opts.task}\n\n${timeNote}` : `Task: ${opts.task}`,
 	});
 	if ("error" in sent) {
 		await bs(["kill", "-s", id]);
@@ -3758,7 +3818,13 @@ export default function (pi: ExtensionAPI) {
 				.map((session) =>
 					withSessionRpcLock(session.id, async () => {
 						const meta = readMeta(session.id);
-						if (meta?.kind !== "subagent" || !meta.budget || meta.budgetKilled) return;
+						if (meta?.kind !== "subagent") return;
+						const now = Date.now();
+						const deadlineAt = subagentDeadline(meta);
+						const timeWarningDue =
+							meta.timeWarnedAt == null && subagentTimeWarningDue(deadlineAt, meta.timeoutMs, now);
+						const budgetActive = meta.budget !== undefined && !meta.budgetKilled;
+						if (!budgetActive && !timeWarningDue) return;
 
 						let progress: Progress;
 						try {
@@ -3767,70 +3833,103 @@ export default function (pi: ExtensionAPI) {
 							return;
 						}
 						if (progress.done) return;
-						const now = Date.now();
-						const hardReason = subagentBudgetViolation(progress, meta.budget);
-						const softReason = subagentBudgetSoftViolation(progress, meta.budget);
-
-						if (hardReason) {
-							if (meta.budgetExceededAt == null) {
-								// The hard grace begins when the violation is observed, even if a
-								// wedged worker never accepts steering. This makes the cap enforceable.
-								meta.budgetExceededAt = now;
-								meta.budgetReason = hardReason;
-								writeMeta(session.id, meta);
-								const latestStatus = await statusOf(session.id);
-								if (latestStatus?.state !== "running") return;
-								const sent = await sendRpc(session.id, {
-									type: "steer",
-									message: `Hard budget reached (${hardReason}). Stop calling tools and return your best answer now.`,
-								});
-								if (!("error" in sent)) await rpcResponse(session.id, sent.offset, "steer", "3s");
-								return;
-							}
-							if (now - meta.budgetExceededAt < SUBAGENT_BUDGET_GRACE_MS) return;
-							const latestStatus = await statusOf(session.id);
-							if (latestStatus?.state !== "running") return;
-							const killed = await bs(["kill", "-s", session.id, "--json"]);
-							if (killed.code !== 0) return;
-							const terminal = await awaitConfirmedTermination(session.id);
-							const current = readMeta(session.id);
-							if (
-								terminal &&
-								isConfirmedTerminalState(terminal.state) &&
-								current?.kind === "subagent" &&
-								current.promptOffset === meta.promptOffset &&
-								current.budgetExceededAt === meta.budgetExceededAt
-							) {
-								current.budgetKilled = true;
-								current.budgetReason = current.budgetReason ?? hardReason;
-								writeMeta(session.id, current);
-							}
-							return;
-						}
-
-						if (!softReason || meta.budgetWarnedAt != null) return;
-						const latestStatus = await statusOf(session.id);
-						if (latestStatus?.state !== "running") return;
-						const sent = await sendRpc(session.id, {
-							type: "steer",
-							message: `Budget is approaching its limit (${softReason}). Wrap up now and preserve your best findings.`,
-						});
-						if ("error" in sent) return;
-						const accepted = await rpcResponse(session.id, sent.offset, "steer", "3s");
-						if (!accepted.ok) return;
-						const current = readMeta(session.id);
-						if (
-							current?.kind === "subagent" &&
-							current.promptOffset === meta.promptOffset &&
-							current.budgetWarnedAt == null
-						) {
-							current.budgetWarnedAt = now;
-							current.budgetWarningReason = softReason;
-							writeMeta(session.id, current);
+						// A hard budget steer or kill supersedes the time warning.
+						if (budgetActive && (await enforceSubagentBudget(session.id, meta, progress, now))) return;
+						if (timeWarningDue && deadlineAt !== undefined) {
+							await warnSubagentTime(session.id, meta, deadlineAt, now);
 						}
 					}),
 				),
 		);
+	}
+
+	/** Applies cost/turn/tool/token budgets; returns true when a hard limit owns this tick. */
+	async function enforceSubagentBudget(
+		id: string,
+		meta: Meta,
+		progress: Progress,
+		now: number,
+	): Promise<boolean> {
+		const hardReason = subagentBudgetViolation(progress, meta.budget);
+		const softReason = subagentBudgetSoftViolation(progress, meta.budget);
+
+		if (hardReason) {
+			if (meta.budgetExceededAt == null) {
+				// The hard grace begins when the violation is observed, even if a
+				// wedged worker never accepts steering. This makes the cap enforceable.
+				meta.budgetExceededAt = now;
+				meta.budgetReason = hardReason;
+				writeMeta(id, meta);
+				const latestStatus = await statusOf(id);
+				if (latestStatus?.state !== "running") return true;
+				const sent = await sendRpc(id, {
+					type: "steer",
+					message: `Hard budget reached (${hardReason}). Stop calling tools and return your best answer now.`,
+				});
+				if (!("error" in sent)) await rpcResponse(id, sent.offset, "steer", "3s");
+				return true;
+			}
+			if (now - meta.budgetExceededAt < SUBAGENT_BUDGET_GRACE_MS) return true;
+			const latestStatus = await statusOf(id);
+			if (latestStatus?.state !== "running") return true;
+			const killed = await bs(["kill", "-s", id, "--json"]);
+			if (killed.code !== 0) return true;
+			const terminal = await awaitConfirmedTermination(id);
+			const current = readMeta(id);
+			if (
+				terminal &&
+				isConfirmedTerminalState(terminal.state) &&
+				current?.kind === "subagent" &&
+				current.promptOffset === meta.promptOffset &&
+				current.budgetExceededAt === meta.budgetExceededAt
+			) {
+				current.budgetKilled = true;
+				current.budgetReason = current.budgetReason ?? hardReason;
+				writeMeta(id, current);
+			}
+			return true;
+		}
+
+		if (!softReason || meta.budgetWarnedAt != null) return false;
+		const latestStatus = await statusOf(id);
+		if (latestStatus?.state !== "running") return false;
+		const sent = await sendRpc(id, {
+			type: "steer",
+			message: `Budget is approaching its limit (${softReason}). Wrap up now and preserve your best findings.`,
+		});
+		if ("error" in sent) return false;
+		const accepted = await rpcResponse(id, sent.offset, "steer", "3s");
+		if (!accepted.ok) return false;
+		const current = readMeta(id);
+		if (
+			current?.kind === "subagent" &&
+			current.promptOffset === meta.promptOffset &&
+			current.budgetWarnedAt == null
+		) {
+			current.budgetWarnedAt = now;
+			current.budgetWarningReason = softReason;
+			writeMeta(id, current);
+		}
+		return false;
+	}
+
+	/** Steers the current task once when most of the worker's absolute timeout has elapsed. */
+	async function warnSubagentTime(id: string, meta: Meta, deadlineAt: number, now: number): Promise<void> {
+		const latestStatus = await statusOf(id);
+		if (latestStatus?.state !== "running") return;
+		const sent = await sendRpc(id, { type: "steer", message: subagentTimeWarning(deadlineAt, now) });
+		if ("error" in sent) return;
+		const accepted = await rpcResponse(id, sent.offset, "steer", "3s");
+		if (!accepted.ok) return;
+		const current = readMeta(id);
+		if (
+			current?.kind === "subagent" &&
+			current.promptOffset === meta.promptOffset &&
+			current.timeWarnedAt == null
+		) {
+			current.timeWarnedAt = now;
+			writeMeta(id, current);
+		}
 	}
 
 	// Exit notifications for kind=process sessions: the poller detects
@@ -5261,10 +5360,16 @@ export default function (pi: ExtensionAPI) {
 				}
 				mode = resolved.mode;
 			}
+			// A follow-up task runs inside the same worker lifetime, so it learns the
+			// remaining time; a task that starts inside the warning window needs no
+			// separate warning.
+			const taskStartedAt = Date.now();
+			const deadlineAt = subagentDeadline(meta);
+			const timeNote = mode === "task" ? subagentTimeNote(deadlineAt, meta.timeoutMs, taskStartedAt) : null;
 			const cmd =
 				mode === "steer"
 					? { type: "steer", message: params.text }
-					: { type: "prompt", message: params.text };
+					: { type: "prompt", message: timeNote ? `${params.text}\n\n${timeNote}` : params.text };
 			const sent = await sendRpc(params.id, cmd);
 			if ("error" in sent) {
 				return {
@@ -5288,6 +5393,10 @@ export default function (pi: ExtensionAPI) {
 					host: meta?.host,
 					registryDir: meta?.registryDir,
 					timeoutMs: meta?.timeoutMs,
+					deadlineAt,
+					timeWarnedAt: subagentTimeWarningDue(deadlineAt, meta.timeoutMs, taskStartedAt)
+						? taskStartedAt
+						: undefined,
 					name: meta?.name,
 					description: meta?.description,
 					launchCommand: meta?.launchCommand,

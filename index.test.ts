@@ -69,7 +69,11 @@ import extension, {
 	subagentBudgetAction,
 	subagentBudgetSoftViolation,
 	subagentBudgetViolation,
+	subagentDeadline,
 	subagentGuidance,
+	subagentTimeNote,
+	subagentTimeWarning,
+	subagentTimeWarningDue,
 	summarizeNotificationCommand,
 	transitionWaitReservation,
 	usageFromProgress,
@@ -692,6 +696,30 @@ test("subagent budgets report the first reached limit", () => {
 	expect(subagentBudgetAction(progress, { maxCost: 0.2 }, 1_000, 31_000, 30_000)).toMatchObject({
 		action: "kill",
 	});
+});
+
+test("subagents see their absolute timeout and are warned once most of it has elapsed", () => {
+	const start = Date.parse("2026-12-09T16:00:00Z");
+	const timeoutMs = 15 * 60_000;
+	const deadline = start + timeoutMs;
+
+	expect(subagentDeadline({ deadlineAt: deadline, startedAt: start + 5_000, timeoutMs })).toBe(deadline);
+	expect(subagentDeadline({ startedAt: start, timeoutMs })).toBe(deadline);
+	expect(subagentDeadline({ startedAt: start })).toBeUndefined();
+
+	const note = subagentTimeNote(deadline, timeoutMs, start + 60_000);
+	expect(note).toContain("stopped at 2026-12-09T16:15:00Z");
+	expect(note).toContain("15m00s timeout");
+	expect(note).toContain("about 14m00s remain");
+	expect(note).toContain("date -u");
+	expect(subagentTimeNote(undefined, undefined, start)).toBeNull();
+
+	// 80% of 15m: the warning window opens 3m before the deadline.
+	expect(subagentTimeWarningDue(deadline, timeoutMs, deadline - 180_001)).toBe(false);
+	expect(subagentTimeWarningDue(deadline, timeoutMs, deadline - 180_000)).toBe(true);
+	expect(subagentTimeWarningDue(deadline, timeoutMs, deadline)).toBe(false);
+	expect(subagentTimeWarningDue(undefined, undefined, deadline - 1)).toBe(false);
+	expect(subagentTimeWarning(deadline, deadline - 150_000)).toContain("about 2m30s remain");
 });
 
 test("a completed subagent task charges nested usage to the parent exactly once", async () => {

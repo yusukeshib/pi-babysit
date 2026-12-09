@@ -57,8 +57,11 @@ try {
  assert.deepEqual(argv.slice(0,2),['--mode','rpc']);
  assert(!argv.includes('--no-session'),'Subagents must retain Pi session persistence');
  const prompt=requests.find(request=>request.type==='prompt');
- assert.equal(prompt.message,'Task: Execute ONLY the actual fake task.');
- assert.equal(requests.filter(request=>request.type==='prompt').at(-1).message,'Follow up ONLY with this exact text.');
+ assert(prompt.message.startsWith('Task: Execute ONLY the actual fake task.\\n\\nTime limit: this worker is stopped at '),prompt.message);
+ assert(prompt.message.includes('(its 15s timeout);'),prompt.message);
+ const followup=requests.filter(request=>request.type==='prompt').at(-1).message;
+ assert(followup.startsWith('Follow up ONLY with this exact text.\\n\\nTime limit: '),followup);
+ assert.equal(typeof meta.deadlineAt,'number');
  for(const description of ['Inspect description persistence','Wait for initial fake task','Inspect fake worker status','Dispatch followup without leaking purpose','Wait for followup fake task','Stop fake worker']) assert(!JSON.stringify(requests).includes(description));
  console.log('fake description persistence passed');
 } finally {
