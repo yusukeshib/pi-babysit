@@ -47,6 +47,8 @@ save();
  writeFileSync(script, `
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import * as fsNamespace from 'node:fs';
+import {spyOn} from 'bun:test';
 import extension, {gcBabysitRoots,validateProcessHost} from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const tools=new Map(); const hooks=new Map(); const messages=[]; const commands=new Map();
 extension({registerTool:t=>tools.set(t.name,t),on:(n,h)=>hooks.set(n,h),registerCommand:(n,c)=>commands.set(n,c),registerMessageRenderer(){},getActiveTools:()=>[],getThinkingLevel:()=> 'low',sendMessage:m=>messages.push(m)});
@@ -89,7 +91,13 @@ set({malformed:true}); const malformed=await call('run',{host:'alpha',name:'malf
 // dismissed with kill instead of staying "running · status unknown" forever.
 const writeMetaFile=(id,value)=>fs.writeFileSync(process.env.PI_BABYSIT_DIR+'/meta/'+id+'.json',JSON.stringify(value));
 writeMetaFile('ghost',{kind:'process',host:'alpha',registryDir:'~/.pi-babysit-remote/fake',name:'ghost',notified:false,startedAt:Date.now()-60000});
-const ghostCheck=await call('check',{id:'ghost'}); assert(!ghostCheck.isError,JSON.stringify(ghostCheck)); assert.equal(meta('ghost').remoteTerminalState,'dead');
+const statSpy=spyOn(fsNamespace,'statSync');
+const ghostCheck=await call('check',{id:'ghost'}); assert(!ghostCheck.isError,JSON.stringify(ghostCheck));
+const checkedMetadata=statSpy.mock.calls.map(([file])=>String(file)).filter(file=>file.includes('/meta/')&&file.endsWith('.json'));
+statSpy.mockRestore();
+assert(checkedMetadata.length>0,'expected to observe metadata stats');
+assert(checkedMetadata.every(file=>file.endsWith('/ghost.json')),JSON.stringify(checkedMetadata));
+assert.equal(meta('ghost').remoteTerminalState,'dead');
 const ghostKill=await call('kill',{id:'ghost'}); assert(!ghostKill.isError,JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes('nothing left to kill'),JSON.stringify(ghostKill)); assert(ghostKill.content[0].text.includes("not in the babysit registry on alpha")); assert(meta('ghost').killNotificationSuppressed);
 // Widget refreshes are passive: no log commands, input hooks, or terminal rows.
 const logReads=()=>read().calls.filter(c=>c.args.includes('log')).length;

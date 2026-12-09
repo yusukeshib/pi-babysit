@@ -585,9 +585,9 @@ async function listSessions(
 	options: { poll?: boolean; ids?: readonly string[] } = {},
 ): Promise<{ sessions: BsSession[] }> {
 	const sessions: BsSession[] = [];
-	const known = trackedMetadata().filter(
-		({ id }) => (!options.poll || !settledSessionIds.has(id)) && (!options.ids || options.ids.includes(id)),
-	).flatMap(({ id, meta }) => {
+	// Targeted status checks (including the subagent wait loop) must not
+	// stat and clone the metadata of every unrelated session.
+	const known = trackedMetadata(options.ids, options.poll).flatMap(({ id, meta }) => {
 		const registry = registryOf(meta);
 		if (registry) return [{ id, meta, ...registry }];
 		// Legacy metadata is resolved once, locally, without contacting the host.
@@ -903,7 +903,17 @@ const logPath = (id: string) =>
 // the metadata itself is still read through the stat-validated readMeta cache.
 let metaIndex: { dir: string; stat: FileIdentity; ids: string[] } | undefined;
 
-function trackedMetadata(): Array<{ id: string; meta: Meta }> {
+function trackedMetadata(ids?: readonly string[], poll = false): Array<{ id: string; meta: Meta }> {
+	return (ids ?? trackedMetadataIds()).flatMap((id) => {
+		// Explicit IDs previously had to match an enumerated filename. Keep
+		// direct lookups confined to that same directory.
+		if (path.basename(`${id}.json`) !== `${id}.json` || (poll && settledSessionIds.has(id))) return [];
+		const meta = readMeta(id);
+		return meta ? [{ id, meta }] : [];
+	});
+}
+
+function trackedMetadataIds(): readonly string[] {
 	const dir = metaDir();
 	let stat: fs.Stats;
 	try {
@@ -921,10 +931,7 @@ function trackedMetadata(): Array<{ id: string; meta: Meta }> {
 		const ids = files.filter((file) => file.endsWith(".json")).map((file) => file.slice(0, -5));
 		metaIndex = { dir, stat: { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino }, ids };
 	}
-	return metaIndex.ids.flatMap((id) => {
-		const meta = readMeta(id);
-		return meta ? [{ id, meta }] : [];
-	});
+	return metaIndex.ids;
 }
 
 /**
@@ -2383,7 +2390,7 @@ const reservedSessionIds = new Set<string>();
  * duplicate atomically.
  */
 async function reserveUniqueSessionId(name?: string): Promise<string> {
-	const taken = new Set(trackedMetadata().map(({ id }) => id));
+	const taken = new Set(trackedMetadataIds());
 	for (const id of reservedSessionIds) taken.add(id);
 	let id: string;
 	if (name === undefined) {
