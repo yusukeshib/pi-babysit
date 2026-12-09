@@ -425,6 +425,13 @@ budget-killed. Usage shown by check/wait is cumulative, and the first terminal
 wait for each task charges that nested usage exactly once to the parent Pi
 session totals.
 
+Every subagent task also states the worker's absolute `timeout`: its stop time
+in UTC and the time remaining, with `date -u` as the clock, so the worker can
+plan its work instead of being cut off without notice. When 80% of the timeout
+has elapsed, the parent poller steers the running task once to finish or return
+its best result. A follow-up task that starts inside that window already gets
+the remaining time in its prompt instead. `timeout: "none"` adds neither.
+
 ## Environment overrides
 
 | Var | Default | Purpose |

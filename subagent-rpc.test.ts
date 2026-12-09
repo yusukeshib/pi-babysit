@@ -54,7 +54,9 @@ const task = 'x'.repeat(50_000);
 const started = await call('babysit_run', { profile: 'subagent', name: 'worker', task, foreground: true, timeout: '60s', reapAfter: 'none' });
 assert(!started.isError, JSON.stringify(started.content));
 const text = started.content[0].text;
-assert(text.includes('received ' + (task.length + 'Task: '.length) + ' bytes'), text);
+// The task arrives intact, followed by the worker's time-limit note.
+const received = Number(/received (\\d+) bytes/.exec(text)?.[1]);
+assert(received > task.length + 'Task: '.length, text);
 const checked = await call('babysit_check', { id: 'worker' });
 assert(!checked.isError, JSON.stringify(checked.content));
 const logCommand = checked.details.logPath ?? '';
@@ -64,7 +66,7 @@ const sent = await call('babysit_send', { id: 'worker', text: 'y'.repeat(20_000)
 assert(!sent.isError, JSON.stringify(sent.content));
 const waited = await call('babysit_wait', { id: 'worker', timeout: '30s' });
 assert(!waited.isError, JSON.stringify(waited.content));
-assert(waited.content[0].text.includes('received 20000 bytes'), waited.content[0].text);
+assert(Number(/received (\\d+) bytes/.exec(waited.content[0].text)?.[1]) > 20_000, waited.content[0].text);
 const { spawnSync } = await import('node:child_process');
 const raw = spawnSync('sh', ['-c', logCommand], { encoding: 'utf8' }).stdout;
 const session = JSON.parse(raw.split('\\n').find((line) => line.includes('"type":"session"')));
