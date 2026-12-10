@@ -45,6 +45,7 @@ import extension, {
 	hostLabel,
 	LOCAL_HOST,
 	metadataRoot,
+	GC_MODULE_IMPORTS,
 	namespaceForRoot,
 	processRuntime,
 	parseEvents,
@@ -2613,6 +2614,25 @@ test("GC treats an unreadable babysit registry as live", () => {
 		expect(readdirSync(rootBase)).toEqual(["old"]);
 	} finally {
 		rmSync(rootBase, { recursive: true, force: true });
+	}
+});
+
+test("index.ts imports only gc.mjs exports that every release has, so /reload survives upgrades", () => {
+	const source = readFileSync(path.join(import.meta.dir, "index.ts"), "utf8");
+	const block = /import \{([^}]*)\} from "\.\/gc\.mjs";/.exec(source)?.[1] ?? "";
+	const imported = block.split(",").map((name) => name.replace(/^\s*type\s+/, "").trim()).filter(Boolean)
+		.filter((name) => !name.startsWith("BabysitGc"));
+	expect([...imported].sort()).toEqual([...GC_MODULE_IMPORTS].sort());
+	// pi-babysit 0.13.0 gc.mjs exports; never extend this list.
+	const released = ["ACTIVE_LEASE_PREFIX", "AUTOMATIC_GC_INTERVAL_MS", "GC_LOCK_FILE", "GC_STAMP_FILE", "gcBabysitRoots", "isConfirmedTerminalState", "processIsAlive"];
+	for (const name of GC_MODULE_IMPORTS) expect(released).toContain(name);
+	expect(source.match(/from "\.\/gc\.mjs"/g)).toHaveLength(1);
+});
+
+test("gc.mjs and index.ts derive the same namespace", async () => {
+	const gc = await import("./gc.mjs");
+	for (const root of ["/a/0193a-b", "/tmp/session root's", `/x/${"b".repeat(200)}`]) {
+		expect(gc.namespaceForRoot(root)).toBe(namespaceForRoot(root));
 	}
 });
 

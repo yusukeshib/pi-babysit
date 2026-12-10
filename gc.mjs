@@ -16,8 +16,9 @@ import { fileURLToPath } from "node:url";
 /** @typedef {{ rootBase: string; currentRoot: string; olderThanMs: number; dryRun?: boolean; now?: number; babysitBin?: string }} BabysitGcOptions */
 
 /**
- * babysit namespace of the pi session whose metadata lives in `root` (see
- * index.ts). Pi session ids are UUIDs; other root names ($PI_BABYSIT_DIR) are
+ * babysit namespace of the pi session whose metadata lives in `root`. index.ts
+ * has its own copy (it must not import new gc.mjs exports; see
+ * GC_MODULE_IMPORTS there), kept equal by a test. Pi session ids are UUIDs; other root names ($PI_BABYSIT_DIR) are
  * mapped onto babysit's namespace alphabet and length limit.
  * @param {string} root
  */
