@@ -59,10 +59,31 @@ import {
 	GC_STAMP_FILE,
 	gcBabysitRoots,
 	isConfirmedTerminalState,
-	namespaceForRoot,
 } from "./gc.mjs";
 
-export { type BabysitGcResult, gcBabysitRoots, isConfirmedTerminalState, namespaceForRoot };
+// `/reload` re-evaluates this file, but Node keeps the gc.mjs module loaded
+// by the previous version. Import only exports that every released gc.mjs has
+// (pinned by a test); collections run gc.mjs freshly in a child process.
+export const GC_MODULE_IMPORTS = [
+	"ACTIVE_LEASE_PREFIX",
+	"AUTOMATIC_GC_INTERVAL_MS",
+	"GC_LOCK_FILE",
+	"GC_STAMP_FILE",
+	"gcBabysitRoots",
+	"isConfirmedTerminalState",
+] as const;
+
+export { type BabysitGcResult, gcBabysitRoots, isConfirmedTerminalState };
+
+/**
+ * babysit namespace of the pi session whose metadata lives in `root`. Pi
+ * session ids are UUIDs; other root names ($PI_BABYSIT_DIR) are mapped onto
+ * babysit's namespace alphabet and length limit. gc.mjs has the same function
+ * (kept in sync by a test).
+ */
+export function namespaceForRoot(root: string): string {
+	return `pi/${path.basename(root).replace(/[^A-Za-z0-9_.:-]/g, "-")}`.slice(0, 128);
+}
 
 const descriptionSchema = Type.String({
 	minLength: 1,
