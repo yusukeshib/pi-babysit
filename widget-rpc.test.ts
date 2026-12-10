@@ -8,7 +8,8 @@ test("RPC polling stays UI-silent, spawns no CLI per tick, and delivers process 
 const dir = mkdtempSync(path.join(tmpdir(), "pi-widget-rpc-"));
 const root = path.join(dir, "root");
 const meta = path.join(root, "rpc-test", "meta");
-const session = path.join(root, "rpc-test", "sessions", "job");
+// The scenario's HOME is `dir`, so the default babysit registry is dir/.babysit.
+const session = path.join(dir, ".babysit", "sessions", "job");
 const calls = path.join(dir, "calls.log");
 const cli = path.join(dir, "babysit");
 	const realCli = Bun.which(process.env.PI_BABYSIT_CLI ?? "babysit");
@@ -16,7 +17,7 @@ const cli = path.join(dir, "babysit");
 mkdirSync(meta, { recursive: true });
 mkdirSync(session, { recursive: true });
 writeFileSync(path.join(meta, "job.json"), JSON.stringify({
-kind: "process", command: "fixture", description: "Background fixture", startedAt: Date.now(),
+kind: "process", command: "fixture", description: "Background fixture", startedAt: Date.now(), namespace: "pi/rpc-test",
 }));
 writeFileSync(path.join(session, "output.log"), "\x1b[32mfixture output\x1b[0m\r\n");
 writeFileSync(calls, "");
@@ -24,7 +25,7 @@ writeFileSync(cli, `#!/usr/bin/env bun
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.15.1');
+if (args[0] === '--version') console.log('babysit 0.16.0');
 else if (args.includes('events') || args.includes('log')) {
  // Registry observation and log reads are the real babysit over the fixture layout.
  const { spawnSync } = await import('node:child_process');
@@ -41,7 +42,7 @@ import extension from ${JSON.stringify(path.join(import.meta.dir, "index.ts"))};
 const session = ${JSON.stringify(session)};
 // Stand-in babysit supervisor: alive while running, gone after the exit.
 const supervisor = spawn('sleep', ['30'], {stdio:'ignore'});
-fs.writeFileSync(session + '/meta.json', JSON.stringify({id:'job', cmd:['fixture'], babysit_pid: supervisor.pid, started_at: new Date().toISOString()}));
+fs.writeFileSync(session + '/meta.json', JSON.stringify({id:'job', cmd:['fixture'], babysit_pid: supervisor.pid, started_at: new Date().toISOString(), namespace:'pi/rpc-test'}));
 const status = (state, exit_code) => fs.writeFileSync(session + '/status.json', JSON.stringify({state, child_pid: null, exit_code, last_change: new Date().toISOString()}));
 status('running', null);
 const hooks = new Map(), messages = [], uiRequests = [];
@@ -74,8 +75,7 @@ try {
  assert.deepEqual(uiRequests, [], 'terminal-session polling must not emit UI requests');
  const spawned = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n').filter(Boolean);
  // One resident registry stream and one log read for the completion; nothing per tick.
- const registry = ${JSON.stringify(path.join(root, "rpc-test"))};
- assert.deepEqual(spawned, ['--version', '--dir ' + registry + ' events', '--dir ' + registry + ' log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
+ assert.deepEqual(spawned, ['--version', 'events --namespace pi/rpc-test', 'log -s job'], 'polling must not spawn the babysit CLI per tick: ' + spawned.join(', '));
 } finally {
  supervisor.kill();
  await hooks.get('session_shutdown')({reason:'reload'});
@@ -84,7 +84,7 @@ try {
 	try {
 		const result = spawnSync(process.execPath, [script], {
 			cwd: import.meta.dir,
-			env: { ...process.env, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
+			env: { ...process.env, HOME: dir, PI_BABYSIT_CLI: cli, PI_BABYSIT_DIR: root, PI_BABYSIT_RETENTION_DAYS: "0" },
 			encoding: "utf8", timeout: 25_000,
 		});
 		expect(result.status, result.stdout + result.stderr).toBe(0);
