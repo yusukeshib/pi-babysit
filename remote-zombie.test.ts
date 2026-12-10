@@ -35,7 +35,10 @@ const events = async sessions => {
 	process.exit(0);
 };
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ host, args, cwd: process.cwd(), dir: process.env.BABYSIT_DIR ?? null }) + '\\n');
-if (args[0] === '--version') { console.log('babysit 0.15.1'); process.exit(0); }
+if (args[0] === '--version') { console.log('babysit 0.16.0'); process.exit(0); }
+// Session ids launched per host, so a registry can list them.
+const launched = h => { try { return fs.readFileSync(${JSON.stringify(calls)} + '.' + h, 'utf8'); } catch { return undefined; } };
+if (args[0] === 'run') fs.writeFileSync(${JSON.stringify(calls)} + '.' + host, args[args.indexOf('--id') + 1]);
 ${fakeBabysit}
 `,
 		{ mode: 0o755 },
@@ -84,14 +87,14 @@ test("a failed or unconfirmed remote launch is never tracked", () => {
 		"pi-remote-launch-",
 		`
 if (args[0] === 'run' && host === 'denied') { console.error('me@denied: Permission denied (publickey).'); process.exit(255); }
-if (args[0] === 'run' && host === 'old') { console.error("error: unexpected argument '--dir' found"); process.exit(2); }
+if (args[0] === 'run' && host === 'old') { console.error("error: unexpected argument '--namespace' found"); process.exit(2); }
 if (args[0] === 'run' && host === 'garbled') { console.log('not json'); process.exit(0); }
 if (args[0] === 'run' && (host === 'good' || host === 'dropped')) {
 	if (host === 'dropped') { console.error('Connection to dropped closed by remote host.'); process.exit(255); }
 	console.log(JSON.stringify({ id: args[args.indexOf('--id') + 1] })); process.exit(0);
 }
 if (args[0] === 'events' && host === 'denied') { console.error('me@denied: Permission denied (publickey).'); process.exit(255); }
-if (args[0] === 'events') await events(host === 'good' || host === 'dropped' ? [{ id: host, state: 'running', alive: true }] : []);
+if (args[0] === 'events') await events((host === 'good' || host === 'dropped') && launched(host) ? [{ id: launched(host), state: 'running', alive: true }] : []);
 console.error('unexpected ' + args.join(' ')); process.exit(1);
 `,
 		{},
@@ -103,7 +106,7 @@ for (const host of ['denied', 'old', 'garbled']) {
 	assert(!fs.existsSync(metaPath(host)), host + ' left tracking behind');
 }
 const old = await call('run', { host: 'old', name: 'old', command: 'true', continueAfterStart: true });
-assert(old.content[0].text.includes('requires babysit 0.15.1 or newer on old'), JSON.stringify(old));
+assert(old.content[0].text.includes('requires babysit 0.16.0 or newer on old'), JSON.stringify(old));
 // A lost reply is resolved through the registry: the worker exists, so track it.
 const dropped = await call('run', { host: 'dropped', name: 'dropped', command: 'true', continueAfterStart: true });
 assert(!dropped.isError, JSON.stringify(dropped));
@@ -111,12 +114,15 @@ assert.equal(readMeta('dropped').host, 'dropped');
 const ok = await call('run', { host: 'good', name: 'good', command: 'true', cwd: '/srv/app', continueAfterStart: true });
 assert(!ok.isError, JSON.stringify(ok));
 assert.equal(readMeta('good').host, 'good');
-assert.equal(readMeta('good').registryDir, '~/.pi-babysit-remote/fake');
+assert.equal(readMeta('good').namespace, 'pi/fake');
+assert.equal(readMeta('good').registryDir, undefined);
 assert.equal(readMeta('good').timeoutMs, 60_000);
 const launch = callLog().find(c => c.host === 'good' && c.args[0] === 'run');
 assert.deepEqual(launch.args.slice(launch.args.indexOf('--cwd'), launch.args.indexOf('--cwd') + 2), ['--cwd', '/srv/app']);
 assert.deepEqual(launch.args.slice(-3), ['sh', '-c', 'true']);
-assert.equal(launch.args[launch.args.indexOf('--id') + 1], 'good');
+assert.equal(launch.args[launch.args.indexOf('--id') + 1], readMeta('good').babysitId);
+assert.match(readMeta('good').babysitId, /^good-[0-9a-f]{6}$/);
+assert.equal(launch.args[launch.args.indexOf('--namespace') + 1], 'pi/fake');
 `,
 	);
 }, 40_000);
@@ -131,9 +137,9 @@ if (args[0] === 'events') await events([]);
 console.error('error: session not found'); process.exit(1);
 `,
 		{
-			"timed-out": { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
-			"still-bounded": { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now, timeoutMs: 3_600_000 },
-			unbounded: { kind: "process", host: "beta", registryDir: "~/r", notified: false, startedAt: now - 300_000 },
+			"timed-out": { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now - 300_000, timeoutMs: 60_000 },
+			"still-bounded": { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now, timeoutMs: 3_600_000 },
+			unbounded: { kind: "process", host: "beta", namespace: "pi/fake", notified: false, startedAt: now - 300_000 },
 		},
 		`
 await new Promise(r => setTimeout(r, 4_000));

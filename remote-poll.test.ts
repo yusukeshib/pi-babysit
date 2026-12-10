@@ -21,7 +21,7 @@ const args = process.argv.slice(2);
 let host = 'local'; if (args[0] === '--host') { host = args[1]; args.splice(0, 2); }
 if (args[0] === '--dir') args.splice(0, 2);
 fs.appendFileSync(${JSON.stringify(calls)}, host + ' ' + args.join(' ') + '\\n');
-if (args[0] === '--version') console.log('babysit 0.15.1');
+if (args[0] === '--version') console.log('babysit 0.16.0');
 else if (host === 'beta') { console.error('ssh: connect to host beta: Connection refused'); process.exit(255); }
 else if (args[0] === 'events') {
 	const emit = value => console.log(JSON.stringify(value));
@@ -55,7 +55,7 @@ await new Promise(r => setTimeout(r, ${waitMs}));
 const widgetText = widget ? widget.render(200).join('\\n') : '';
 await hooks.get('session_shutdown')({ reason: 'reload' });
 const lines = fs.readFileSync(${JSON.stringify(calls)}, 'utf8').trim().split('\\n');
-const connects = host => lines.filter(l => l === host + ' events').length;
+const connects = host => lines.filter(l => l === host + ' events --namespace pi/fake').length;
 const readMeta = id => JSON.parse(fs.readFileSync(${JSON.stringify(meta)} + '/' + id + '.json', 'utf8'));
 ${assertions}
 console.log('remote poll scenario passed');
@@ -81,12 +81,12 @@ console.log('remote poll scenario passed');
 test("poller skips settled remote hosts and backs off unreachable ones", () => {
 	runPollScenario(
 		{
-			done: { kind: "process", host: "alpha", registryDir: "~/r", remoteTerminalState: "exited", notified: true },
-			lost: { kind: "process", host: "beta", registryDir: "~/r" },
+			done: { kind: "process", host: "alpha", namespace: "pi/fake", remoteTerminalState: "exited", notified: true },
+			lost: { kind: "process", host: "beta", namespace: "pi/fake" },
 			"finished-offline": {
 				kind: "process",
 				host: "beta",
-				registryDir: "~/r",
+				namespace: "pi/fake",
 				remoteTerminalState: "exited",
 				remoteExitCode: 3,
 				notified: true,
@@ -117,8 +117,11 @@ assert(!widgetText.includes('finished-offline'), widgetText);
 test("poller resolves missing and legacy remote workers", () => {
 	runPollScenario(
 		{
-			missing: { kind: "process", host: "gamma", registryDir: "~/r", notified: false, startedAt: Date.now() },
+			missing: { kind: "process", host: "gamma", namespace: "pi/fake", babysitId: "missing-abc123", notified: false, startedAt: Date.now() },
 			legacy: { kind: "process", host: "delta", remoteId: "pi-old", notified: false, startedAt: Date.now() },
+			// Before namespaces, sessions lived in per-pi-session state roots.
+			"root-local": { kind: "process", registryDir: "/old/root", notified: false, startedAt: Date.now() },
+			"root-remote": { kind: "process", host: "epsilon", registryDir: "~/.pi-babysit-remote/x", notified: false, startedAt: Date.now() },
 		},
 		3_000,
 		`
@@ -129,7 +132,12 @@ assert.equal(readMeta('missing').remoteTerminalState, 'dead');
 assert.equal(readMeta('missing').notified, true);
 assert.equal(readMeta('legacy').remoteTerminalState, 'dead');
 assert.equal(readMeta('legacy').notified, true);
+assert(text.includes('root-local') && text.includes('/old/root'), text);
+assert(text.includes('root-remote') && text.includes('epsilon'), text);
+for (const id of ['root-local', 'root-remote']) assert.equal(readMeta(id).remoteTerminalState, 'dead');
 assert.equal(connects('delta'), 0);
+assert.equal(connects('epsilon'), 0);
+assert(!lines.some(l => l.startsWith('local events')), lines.join('\\n'));
 assert.equal(connects('gamma'), 1);
 assert(!widgetText.includes('missing') && !widgetText.includes('legacy'), widgetText);
 `,

@@ -79,8 +79,10 @@ process.exit(0);
 		expect(result.status, result.stdout + result.stderr).toBe(0);
 		expect(result.stdout).toContain("ok");
 	} finally {
-		spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["kill", "-s", "slow"], {
-			env: { ...process.env, BABYSIT_DIR: path.join(dir, "root") }, encoding: "utf8", timeout: 5_000,
+		const env: NodeJS.ProcessEnv = { ...process.env };
+		delete env.BABYSIT_DIR;
+		spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["kill", "--namespace", "pi/time-limit"], {
+			env, encoding: "utf8", timeout: 5_000,
 		});
 		rmSync(dir, { recursive: true, force: true });
 	}

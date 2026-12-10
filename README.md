@@ -13,7 +13,7 @@ It retires both `@mjakl/pi-processes` (the `process` tool) and the old
 pi install npm:@yusukeshib/pi-babysit
 ```
 
-Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.15.1 or
+Then install [`babysit`](https://github.com/yusukeshib/babysit) **0.16.0 or
 newer** (the extension does **not** auto-install it):
 
 ```sh
@@ -22,13 +22,15 @@ cargo install --git https://github.com/yusukeshib/babysit
 
 or grab a prebuilt binary from the
 [releases](https://github.com/yusukeshib/babysit/releases) and put it on your
-`PATH`. If it is missing or older than 0.15.1, every tool and the `/babysit`
+`PATH`. If it is missing or older than 0.16.0, every tool and the `/babysit`
 command fail with upgrade instructions.
 
 ## The model
 
 Every session is a babysit worker owning a PTY, recording all output to a log,
-reachable from anywhere (`~/.pi-babysit/<pi-session-id>/`). Two kinds:
+reachable from anywhere. Workers live in each host's babysit registry
+(`~/.babysit`) under the namespace `pi/<pi-session-id>`; pi-babysit's own
+metadata lives in `~/.pi-babysit/<pi-session-id>/`. Two kinds:
 
 | kind | started by | completion | on completion |
 | ---- | ---------- | ---------- | ------------- |
@@ -106,25 +108,27 @@ execution.
 
 ## One model for every host
 
-Every session lives in a babysit registry identified by a host and a state root:
-this machine (`host` omitted or `"local"`) uses the Pi session's root under
-`PI_BABYSIT_DIR`; an SSH host uses `~/.pi-babysit-remote/<pi-session-id>` there.
-Every operation is the same babysit command with the registry named explicitly,
-`babysit [--host H] --dir D <command>`, so status, waits, logs, search, kill and
-failure handling behave identically on every host:
+Every session lives in the default babysit registry of its host (this machine
+when `host` is omitted or `"local"`, otherwise an SSH host), in the babysit
+namespace `pi/<pi-session-id>`. Every operation is the same babysit command,
+`babysit [--host H] <command> -s ID`, so status, waits, logs, search, kill and
+failure handling behave identically on every host. A registry is shared by
+every Pi session and by manual `babysit` use, so a session's babysit id is its
+Pi id plus a random suffix (for example `build-3f9a1c`); tools keep using the
+Pi id.
 
-- **Status** comes from one persistent `babysit [--host H] --dir D events`
-  connection per registry, which pushes registry changes; explicit checks add a
+- **Status** comes from one persistent `babysit [--host H] events --namespace NS`
+  connection per host and namespace, which pushes registry changes; explicit checks add a
   sync barrier on it. The background poller reads the pushed snapshot without
   spawning anything per tick.
 - **Waits** use `babysit wait`. babysit records a terminal state only after the
   final output reached the log, so output read after an exit is complete.
 - **Output** is read with `babysit log` (`--tail`, and `--grep` for `pattern`,
   which is a Rust regex). Results show an executable
-  `babysit [--host …] --dir … log -s …` command as the log locator.
-- **Launches** pass `--id`, `--cwd` and `--env` to `babysit run -d`. A session
-  has the same id on its host as in Pi and is tracked only after babysit
-  confirmed its registration.
+  `babysit [--host …] log -s …` command as the log locator.
+- **Launches** pass `--id`, `--namespace`, `--cwd` and `--env` to
+  `babysit run -d`. A session is tracked only after babysit confirmed its
+  registration.
 
 Subagents use the same registries and commands, so `host` works for them too:
 
@@ -137,11 +141,11 @@ Subagents use the same registries and commands, so `host` works for them too:
 - **Progress** comes from Pi's RPC event stream, read with
   `babysit log --raw --since N --json` once and then streamed by one resident
   `babysit log --raw --follow --since N` per running subagent. Results show
-  `babysit [--host …] --dir … log -s … --raw` as the log locator.
+  `babysit [--host …] log -s … --raw` as the log locator.
 
 ## Remote processes over SSH
 
-Install `babysit` 0.15.1 or newer on both machines, and configure
+Install `babysit` 0.16.0 or newer on both machines, and configure
 non-interactive SSH access. Remote subagents also need `pi` on the host's
 `PATH` (with its own model credentials) and pi-babysit 0.12.0 or newer installed
 there; an older remote pi-babysit still runs the subagent, but it is not
@@ -168,9 +172,8 @@ from the host's `PATH` with that host's Pi configuration; attaching to a remote
 subagent shows its raw JSONL stream, because the pretty printer
 (`PI_BABYSIT_VIEW_CMD`) is a script on this machine.
 
-The remote state root is separate from `~/.pi-babysit` so a pi-babysit GC
-running on that host never collects it, and manual sessions (in `~/.babysit`)
-are never listed, adopted, or killed. Resume the same Pi session to reconnect.
+Sessions outside the Pi session's namespace (including manual sessions) are
+never listed, adopted, or killed. Resume the same Pi session to reconnect.
 Remote logs stay on the host and are never deleted by pi-babysit.
 
 A registry connection failure (for example SSH) is **unknown status**, not
@@ -181,9 +184,13 @@ is persisted. Attached foreground interruption stops the transport immediately
 (the CLI runs in its own process group), then explicitly kills the worker and
 claims cleanup only after terminal-state confirmation; unreachable cleanup is
 reported as unverified. Detached waits do not own the worker. Pi quit attempts
-cleanup of tracked workers (and of untracked work in this machine's root, which
-commands inherit as `BABYSIT_DIR`), reporting unverified cleanup to stderr.
-Local GC retains roots with unresolved remote identities.
+cleanup of tracked workers (and of untracked work in this machine's namespace,
+which commands inherit as `BABYSIT_NAMESPACE`), reporting unverified cleanup to
+stderr. Local GC retains roots with unresolved remote identities.
+
+Sessions recorded by pi-babysit 0.13 or older (per-Pi-session babysit state
+roots) are no longer tracked: they resolve once as `dead` with a note naming
+their babysit id and old state root, and they may still be running.
 
 When a registry answers but does not list a tracked worker (for example a
 record removed on the host), the session is resolved as `dead` with a "not in
@@ -211,7 +218,7 @@ work. Explicit `babysit_check`/`wait`/`kill` calls always query the registry.
 | Command | What it does |
 | ------- | ------------ |
 | `/babysit` | Arrow-key picker over all sessions. Renders an **inline snapshot** (no tmux): running **process** → current rendered screen + recent output + a copy-paste `babysit attach` take-over hint (detach `Ctrl-\ Ctrl-\`); running **subagent** → read-only progress (RPC stdin stays untouchable); finished → summary. Re-run `/babysit` to refresh |
-| `/babysit gc [days]` | Preview and confirm deletion of old Pi-session roots (default 14 days). Active leases, live supervisor/child PIDs, unknown states, the current root, and recent roots are retained; old empty roots are eligible once their lease is gone. Deletion uses a GC lock and atomic rename |
+| `/babysit gc [days]` | Preview and confirm deletion of old Pi-session roots (default 14 days). Active leases, live sessions in the root's babysit namespace (or any root when the local babysit registry cannot be read), live supervisor/child PIDs in legacy roots, unknown states, the current root, and recent roots are retained; old empty roots are eligible once their lease is gone. Deletion uses a GC lock and atomic rename, then runs `babysit prune --namespace` for the deleted root |
 
 The TUI-only widget below the editor lists all running sessions, newest first,
 including reusable idle agents. Summary counts use `RUNNING` / `IDLE`; rows show
@@ -221,8 +228,8 @@ Older sessions fall back to their command or task. Rows truncate to terminal wid
 with `…`. In fullscreen mode, click the single `⧉` icon at the right edge of a row
 to copy that session's shell-quoted `babysit log` command (for a subagent, the
 command piped into pi-tail; see [Viewing a subagent transcript](#viewing-a-subagent-transcript)).
-The command names the registry
-(`--dir`, plus `--host` for SSH hosts), without executing the command or changing
+The command names the session's babysit id
+(plus `--host` for SSH hosts), without executing the command or changing
 the input buffer. The icon changes in place: `…` while copying, `✓` on success,
 or `!` on failure. The result stays visible for two seconds before returning to
 `⧉`, including across list refreshes. Only the icon is clickable; rows never expand.
@@ -294,7 +301,7 @@ renders Pi's standard RPC event stream with Pi's own components. It is the same
 on every host:
 
 ```sh
-'babysit' [--host H] --dir D log -s ID --raw --follow | pi-tail
+'babysit' [--host H] log -s ID --raw --follow | pi-tail
 ```
 
 ## Execution timeouts
@@ -436,7 +443,7 @@ the remaining time in its prompt instead. `timeout: "none"` adds neither.
 
 | Var | Default | Purpose |
 | --- | ------- | ------- |
-| `PI_BABYSIT_DIR` | `~/.pi-babysit` | babysit state root (namespaced per pi session) |
+| `PI_BABYSIT_DIR` | `~/.pi-babysit` | pi-babysit metadata root (one directory per pi session; babysit sessions live in `~/.babysit`) |
 | `PI_BABYSIT_BIN` | `pi` | agent binary for subagents |
 | `PI_BABYSIT_CLI` | `babysit` | babysit binary |
 | `PI_BABYSIT_VIEW_CMD` | bundled `format-stream.mjs` | live-attach pretty printer for subagent JSONL (`""` disables) |
@@ -451,7 +458,7 @@ the remaining time in its prompt instead. `timeout: "none"` adds neither.
 | `PI_BABYSIT_NOTIFY_BATCH_MAX_BYTES` | `8000` | hard cap for one aggregated completion notification |
 | `PI_BABYSIT_ALLOW_BASH` | unset | set to `1` to bypass direct-Bash redirection (emergency escape hatch) |
 
-Requires `babysit` 0.15.1 or newer and `pi` on `PATH`. The extension does **not**
+Requires `babysit` 0.16.0 or newer and `pi` on `PATH`. The extension does **not**
 auto-install `babysit`: if the binary is missing or too old, every tool and the
 `/babysit` command fail with install instructions (`cargo install --git
 https://github.com/yusukeshib/babysit` or a prebuilt release), and a warning is

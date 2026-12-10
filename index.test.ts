@@ -44,6 +44,8 @@ import extension, {
 	registryEventsArgs,
 	hostLabel,
 	LOCAL_HOST,
+	metadataRoot,
+	namespaceForRoot,
 	processRuntime,
 	parseEvents,
 	parseRpcResponseBytes,
@@ -151,11 +153,27 @@ async function run(command: string, extras: Record<string, unknown> = {}) {
 	}>;
 }
 
-/** State root named by a `babysit --dir DIR log -s ID` command. */
-function registryDirOf(logCommand: string): string {
-	const match = /--dir ((?:'[^']*'|\\')+)/.exec(logCommand);
-	if (!match) throw new Error(`no --dir in ${logCommand}`);
-	return match[1].replace(/'\\''/g, "'").replace(/^'|'$/g, "");
+/** babysit id named by a `babysit log -s ID` command. */
+function babysitIdOf(logCommand: string): string {
+	const match = / -s '([^']+)'/.exec(logCommand);
+	if (!match) throw new Error(`no -s in ${logCommand}`);
+	return match[1];
+}
+
+/** Environment for direct babysit calls: the default root, no inherited namespace. */
+function babysitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
+	delete env.BABYSIT_DIR;
+	if (!("BABYSIT_NAMESPACE" in extra)) delete env.BABYSIT_NAMESPACE;
+	return env;
+}
+
+const babysitSessionDir = (babysitId: string) => path.join(os.homedir(), ".babysit", "sessions", babysitId);
+const metaFile = (id: string) => path.join(metadataRoot(), "meta", `${id}.json`);
+
+/** Overwrite tracked metadata fields while keeping its babysit identity. */
+function patchMeta(id: string, patch: Record<string, unknown>): void {
+	writeFileSync(metaFile(id), JSON.stringify({ ...JSON.parse(readFileSync(metaFile(id), "utf8")), ...patch }));
 }
 
 test("babysit_run description schema rejects missing and blank labels", () => {
@@ -188,8 +206,7 @@ test("babysit_run trims and persists local descriptions", async () => {
 	const result = await run("printf description-ok", { description: "  Verify local persistence \n", foreground: true });
 	expect(result.isError).not.toBe(true);
 	expect(result.details.description).toBe("Verify local persistence");
-	const root = registryDirOf(result.details.logPath);
-	const meta = JSON.parse(readFileSync(path.join(root, "meta", `${result.details.id}.json`), "utf8"));
+	const meta = JSON.parse(readFileSync(metaFile(result.details.id), "utf8"));
 	expect(meta.description).toBe("Verify local persistence");
 });
 
@@ -437,11 +454,11 @@ test("babysit_run renders a status label for quick and background results", () =
 	).toContain("<error>TERMINATED</error>");
 });
 
-test("babysit version policy requires 0.15.1 or newer", () => {
-	expect(isSupportedBabysitVersion("babysit 0.15.0")).toBe(false);
-	expect(isSupportedBabysitVersion("babysit 0.15.1-beta.1")).toBe(false);
-	expect(isSupportedBabysitVersion("babysit 0.15.1")).toBe(true);
-	expect(isSupportedBabysitVersion("babysit 0.16.0-beta.1")).toBe(true);
+test("babysit version policy requires 0.16.0 or newer", () => {
+	expect(isSupportedBabysitVersion("babysit 0.15.2")).toBe(false);
+	expect(isSupportedBabysitVersion("babysit 0.16.0-beta.1")).toBe(false);
+	expect(isSupportedBabysitVersion("babysit 0.16.0")).toBe(true);
+	expect(isSupportedBabysitVersion("babysit 0.17.0-beta.1")).toBe(true);
 	expect(isSupportedBabysitVersion("babysit 1.0.0")).toBe(true);
 	expect(isSupportedBabysitVersion("unknown")).toBe(false);
 });
@@ -746,11 +763,7 @@ test("a completed subagent task charges nested usage to the parent exactly once"
 	].map((event) => JSON.stringify(event)).join("\n") + "\n";
 	const encoded = Buffer.from(events).toString("base64");
 	const processResult = await run(`printf %s '${encoded}' | base64 -d`);
-	const root = registryDirOf(processResult.details.logPath);
-	writeFileSync(
-		path.join(root, "meta", `${processResult.details.id}.json`),
-		JSON.stringify({ kind: "subagent", task: "accounting test", promptOffset: 0 }),
-	);
+	patchMeta(processResult.details.id, { kind: "subagent", task: "accounting test", promptOffset: 0 });
 
 	const [first, second] = await Promise.all([
 		tools.get("babysit_wait").execute("usage-first", { description: "Verify wait behavior", id: processResult.details.id }),
@@ -1747,9 +1760,7 @@ test("only a real Pi quit terminates babysit sessions", () => {
 
 test("Pi reload preserves workers and Pi quit terminates all workers", async () => {
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
-	const rootBase = process.env.PI_BABYSIT_DIR ?? path.join(os.homedir(), ".pi-babysit");
 	const sessionId = `shutdown-test-${Date.now()}-${sequence++}`;
-	const root = path.join(rootBase, sessionId);
 	const lifecycleCtx = {
 		hasUI: false,
 		cwd: process.cwd(),
@@ -1760,7 +1771,8 @@ test("Pi reload preserves workers and Pi quit terminates all workers", async () 
 	const invoke = (args: string[]) =>
 		spawnSync(binary, args, {
 			encoding: "utf8",
-			env: { ...process.env, BABYSIT_DIR: root },
+			// Like a command started inside this Pi session.
+			env: babysitEnv({ BABYSIT_NAMESPACE: `pi/${sessionId}` }),
 		});
 
 	try {
@@ -1798,7 +1810,8 @@ test("Pi reload preserves workers and Pi quit terminates all workers", async () 
 		}
 	} finally {
 		for (const id of ids) invoke(["kill", "-s", id, "--json"]);
-		rmSync(root, { recursive: true, force: true });
+		rmSync(metadataRoot(), { recursive: true, force: true });
+		invoke(["prune", "--namespace", `pi/${sessionId}`]);
 	}
 });
 
@@ -1839,10 +1852,9 @@ test("attached foreground abort terminates while detached foreground abort prese
 	);
 	expect(attachedStatus.details.status.state).not.toBe("running");
 	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
-	const root = registryDirOf(attached.details.logPath);
-	const persisted = spawnSync(binary, ["status", "-s", attached.details.id, "--json"], {
+	const persisted = spawnSync(binary, ["status", "-s", babysitIdOf(attached.details.logPath), "--json"], {
 		encoding: "utf8",
-		env: { ...process.env, BABYSIT_DIR: root },
+		env: babysitEnv(),
 	});
 	expect(persisted.status).toBe(0);
 	expect(JSON.parse(persisted.stdout).status.child_pid).toBeNull();
@@ -1881,7 +1893,7 @@ test("babysit_kill returns success only after terminal state is persisted", asyn
 	);
 	expect(started.isError).not.toBe(true);
 	const id = started.details.id as string;
-	const root = registryDirOf(started.details.logPath);
+	const bsId = babysitIdOf(started.details.logPath);
 	try {
 		const result = await tools.get("babysit_kill").execute(
 			"test",
@@ -1894,21 +1906,21 @@ test("babysit_kill returns success only after terminal state is persisted", asyn
 		expect(result.content[0]?.text).toContain("confirmed");
 		expect(["killed", "exited"]).toContain(result.details.status);
 
-		const checked = spawnSync(binary, ["status", "-s", id, "--json"], {
+		const checked = spawnSync(binary, ["status", "-s", bsId, "--json"], {
 			encoding: "utf8",
-			env: { ...process.env, BABYSIT_DIR: root },
+			env: babysitEnv(),
 		});
 		expect(checked.status).toBe(0);
 		const status = JSON.parse(checked.stdout).status;
 		expect(["killed", "exited"]).toContain(status.state);
 		expect(status.child_pid).toBeNull();
 	} finally {
-		spawnSync(binary, ["kill", "-s", id, "--json"], {
+		spawnSync(binary, ["kill", "-s", bsId, "--json"], {
 			stdio: "ignore",
-			env: { ...process.env, BABYSIT_DIR: root },
+			env: babysitEnv(),
 		});
-		rmSync(path.join(root, "sessions", id), { recursive: true, force: true });
-		rmSync(path.join(root, "meta", `${id}.json`), { force: true });
+		rmSync(babysitSessionDir(bsId), { recursive: true, force: true });
+		rmSync(metaFile(id), { force: true });
 	}
 });
 
@@ -1997,7 +2009,7 @@ test("small process output is returned with metadata and a log path", async () =
 	expect(text).toContain("completed successfully");
 	expect(text).toContain(`Log: ${result.details.logPath}`);
 	expect(text).toContain("private-output-line");
-	expect(readFileSync(path.join(registryDirOf(result.details.logPath), "sessions", result.details.id, "output.log"), "utf8")).toContain("private-output-line");
+	expect(readFileSync(path.join(babysitSessionDir(babysitIdOf(result.details.logPath)), "output.log"), "utf8")).toContain("private-output-line");
 });
 
 test("foreground process mode returns a long command result in one tool call", async () => {
@@ -2216,7 +2228,7 @@ test("babysit_check searches a session log with bounded latest matches", async (
 	expect(missing.isError).toBe(true);
 	expect(missing.content[0]?.text).toContain("No such session");
 
-	unlinkSync(path.join(registryDirOf(result.details.logPath), "sessions", result.details.id, "output.log"));
+	unlinkSync(path.join(babysitSessionDir(babysitIdOf(result.details.logPath)), "output.log"));
 	const missingLog = await tools.get("babysit_check").execute("test", { description: "Verify check behavior",
 		id: result.details.id,
 		pattern: "ERROR",
@@ -2243,7 +2255,7 @@ test("failed commands persist their error bit through Pi's tool_result hook", as
 	expect(result.details.runtime).toMatch(/^\d+s$/);
 	expect(text).toContain(`exited with code 7 after ${result.details.runtime}.`);
 	expect(text).toContain("fail-detail");
-	expect(readFileSync(path.join(registryDirOf(result.details.logPath), "sessions", result.details.id, "output.log"), "utf8")).toContain("fail-detail");
+	expect(readFileSync(path.join(babysitSessionDir(babysitIdOf(result.details.logPath)), "output.log"), "utf8")).toContain("fail-detail");
 });
 
 test("unexpected worker loss is diagnosed without replaying by default", async () => {
@@ -2468,12 +2480,9 @@ test("babysit_wait returns early for queued steering, not follow-ups, and leaves
 	const target = await start("process", "sleep 60");
 	const subagent = await start("subagent", "sleep 60");
 	const quick = await start("quick", "printf steering-quick-done");
-	const root = registryDirOf(target.logPath);
 	// A worker whose RPC stream never settles exercises the subagent wait path.
-	writeFileSync(
-		path.join(root, "meta", `${subagent.id}.json`),
-		JSON.stringify({ kind: "subagent", task: "steering test", promptOffset: 0 }),
-	);
+	patchMeta(subagent.id, { kind: "subagent", task: "steering test", promptOffset: 0 });
+	const bsIds = new Map([target, subagent].map((details) => [details.id, babysitIdOf(details.logPath)]));
 
 	let pending = false;
 	const waitCtx = { ...ctx, hasPendingMessages: () => pending };
@@ -2496,9 +2505,9 @@ test("babysit_wait returns early for queued steering, not follow-ups, and leaves
 	};
 	const state = (id: string) =>
 		JSON.parse(
-			spawnSync(binary, ["status", "-s", id, "--json"], {
+			spawnSync(binary, ["status", "-s", bsIds.get(id)!, "--json"], {
 				encoding: "utf8",
-				env: { ...process.env, BABYSIT_DIR: root },
+				env: babysitEnv(),
 			}).stdout,
 		).status.state;
 
@@ -2561,14 +2570,61 @@ test("babysit_wait returns early for queued steering, not follow-ups, and leaves
 		pending = false;
 		hooks.get("message_start")({ type: "message_start", message: { role: "user", content: [] } });
 		for (const id of [target.id, subagent.id]) {
-			spawnSync(binary, ["kill", "-s", id, "--json"], { env: { ...process.env, BABYSIT_DIR: root } });
+			spawnSync(binary, ["kill", "-s", bsIds.get(id)!, "--json"], { env: babysitEnv() });
 		}
 	}
 }, 60_000);
 
+test("GC keeps roots whose babysit namespace is live and prunes it after collection", () => {
+	const binary = process.env.PI_BABYSIT_CLI ?? "babysit";
+	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-ns-"));
+	const name = `gc-ns-${Date.now()}-${sequence++}`;
+	const namespace = `pi/${name}`;
+	const env = babysitEnv();
+	const gc = () => gcBabysitRoots({ rootBase, currentRoot: "none", olderThanMs: 0, dryRun: false, now: Date.now() + 1e9, babysitBin: binary });
+	try {
+		mkdirSync(path.join(rootBase, name, "meta"), { recursive: true });
+		writeFileSync(path.join(rootBase, name, "meta", "job.json"), JSON.stringify({ kind: "process", namespace, babysitId: `${name}-job` }));
+		const started = spawnSync(binary, ["run", "-d", "--json", "--no-tty", "--id", `${name}-job`, "--namespace", namespace, "--", "sleep", "60"], { encoding: "utf8", env });
+		expect(started.status, started.stderr).toBe(0);
+
+		const live = gc();
+		expect(live.skippedLive).toContain(name);
+		expect(readdirSync(rootBase)).toContain(name);
+
+		expect(spawnSync(binary, ["kill", "--namespace", namespace], { encoding: "utf8", env }).status).toBe(0);
+		const collected = gc();
+		expect(collected.deleted).toEqual([name]);
+		const listed = spawnSync(binary, ["list", "--json", "--namespace", namespace], { encoding: "utf8", env });
+		expect(JSON.parse(listed.stdout)).toEqual([]);
+	} finally {
+		spawnSync(binary, ["kill", "--namespace", namespace], { env });
+		spawnSync(binary, ["prune", "--namespace", namespace], { env });
+		rmSync(rootBase, { recursive: true, force: true });
+	}
+});
+
+test("GC treats an unreadable babysit registry as live", () => {
+	const rootBase = mkdtempSync(path.join(os.tmpdir(), "babysit-gc-broken-"));
+	try {
+		mkdirSync(path.join(rootBase, "old", "meta"), { recursive: true });
+		const result = gcBabysitRoots({ rootBase, currentRoot: "none", olderThanMs: 0, dryRun: false, now: Date.now() + 1e9, babysitBin: "/nonexistent/babysit" });
+		expect(result.skippedLive).toEqual(["old"]);
+		expect(readdirSync(rootBase)).toEqual(["old"]);
+	} finally {
+		rmSync(rootBase, { recursive: true, force: true });
+	}
+});
+
+test("namespaces map any metadata root onto babysit's namespace alphabet", () => {
+	expect(namespaceForRoot("/home/u/.pi-babysit/0193a-b")).toBe("pi/0193a-b");
+	expect(namespaceForRoot("/tmp/session root's")).toBe("pi/session-root-s");
+	expect(namespaceForRoot(`/x/${"a".repeat(200)}`).length).toBe(128);
+});
+
 test("every host's registry is observed with the same babysit command shape", () => {
-	expect(registryEventsArgs(LOCAL_HOST, "/root/sid")).toEqual(["--dir", "/root/sid", "events"]);
-	expect(registryEventsArgs("user@box", "~/.pi-babysit-remote/sid")).toEqual(["--host", "user@box", "--dir", "~/.pi-babysit-remote/sid", "events"]);
+	expect(registryEventsArgs(LOCAL_HOST, "pi/sid")).toEqual(["events", "--namespace", "pi/sid"]);
+	expect(registryEventsArgs("user@box", "pi/sid")).toEqual(["--host", "user@box", "events", "--namespace", "pi/sid"]);
 	expect(hostLabel(LOCAL_HOST)).toBe("this machine");
 	expect(hostLabel("user@box")).toBe("user@box");
 });

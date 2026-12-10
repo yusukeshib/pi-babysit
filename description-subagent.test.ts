@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { namespaceForRoot } from "./gc.mjs";
 
 test("fake subagent persists a trimmed description without changing its task", () => {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "babysit-description-agent-"));
@@ -79,8 +80,10 @@ try {
 		expect(result.stdout).toContain("fake description persistence passed");
 	} finally {
 		// Also clean up if the bounded scenario was terminated before its finally.
-		spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["kill", "-s", name], {
-			env: { ...process.env, BABYSIT_DIR: root }, encoding: "utf8", timeout: 5_000,
+		const env: NodeJS.ProcessEnv = { ...process.env };
+		delete env.BABYSIT_DIR;
+		spawnSync(process.env.PI_BABYSIT_CLI ?? "babysit", ["kill", "--namespace", namespaceForRoot(root)], {
+			env, encoding: "utf8", timeout: 5_000,
 		});
 		rmSync(dir, { recursive: true, force: true });
 	}

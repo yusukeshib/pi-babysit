@@ -3,8 +3,9 @@
  * substrate for quick commands, background processes, AND pi subagents. Retires both `pi-processes`
  * (the `process` tool) and `pi-subagent`.
  *
- * Every session is a babysit-supervised PTY (state in $PI_BABYSIT_DIR,
- * default ~/.pi-babysit, namespaced per pi session). Two KINDS of session:
+ * Every session is a babysit-supervised PTY in the host's babysit registry,
+ * under the babysit namespace `pi/<pi session id>`; pi's own metadata lives in
+ * $PI_BABYSIT_DIR (default ~/.pi-babysit/<pi session id>). Two KINDS of session:
  *
  *   kind=process   `babysit_run { command }` — builds, tests, dev servers,
  *                  watchers, interactive TUIs. Completion = process exit.
@@ -58,9 +59,10 @@ import {
 	GC_STAMP_FILE,
 	gcBabysitRoots,
 	isConfirmedTerminalState,
+	namespaceForRoot,
 } from "./gc.mjs";
 
-export { type BabysitGcResult, gcBabysitRoots, isConfirmedTerminalState };
+export { type BabysitGcResult, gcBabysitRoots, isConfirmedTerminalState, namespaceForRoot };
 
 const descriptionSchema = Type.String({
 	minLength: 1,
@@ -74,12 +76,17 @@ function requireDescription(value: unknown): void {
 	}
 }
 
-// Dedicated babysit state root so pi-managed sessions never collide with the
-// user's own manual `babysit` sessions. The base is namespaced per pi session
-// on session_start (BABYSIT_DIR=<base>/<session-id>), so each pi session only
-// sees its own sessions in list/widget/kill.
+// pi-babysit's own state (session metadata) per pi session lives in ROOT,
+// set on session_start to <base>/<session-id>. The babysit sessions themselves
+// live in each host's default babysit registry under the namespace
+// NAMESPACE = `pi/<basename(ROOT)>`, so each pi session only sees its own
+// sessions in list/widget/kill, and commands it launches inherit the namespace
+// through $BABYSIT_NAMESPACE.
 const ROOT_BASE = process.env.PI_BABYSIT_DIR ?? path.join(os.homedir(), ".pi-babysit");
 let ROOT = ROOT_BASE;
+/** This pi session's metadata root (tests inspect it). */
+export const metadataRoot = (): string => ROOT;
+const currentNamespace = (): string => namespaceForRoot(ROOT);
 const PI_BIN = process.env.PI_BABYSIT_BIN ?? "pi";
 const BABYSIT_BIN = process.env.PI_BABYSIT_CLI ?? "babysit";
 const SHELL = process.env.SHELL ?? "sh";
@@ -250,7 +257,6 @@ function bs(
 		signal?: AbortSignal;
 		env?: Record<string, string | undefined>;
 		host?: string;
-		registryDir?: string;
 		/** Return complete stdout even for log/screen reads (log mirroring). */
 		unboundedStdout?: boolean;
 		/** Bound for log/screen stdout; the newest bytes are kept. */
@@ -258,16 +264,14 @@ function bs(
 	} = {},
 ): Promise<{ stdout: string; stderr: string; code: number; truncated?: boolean }> {
 	if (args[0] !== "--version") {
-		// Every session lives in a registry (host, dir) and every operation names it
-		// explicitly: the same command line shape for this machine and SSH hosts.
+		// Every session lives in its host's babysit registry; `-s` names pi's id,
+		// which is rewritten to the session's babysit id there. The same command
+		// line shape serves this machine and SSH hosts.
 		const sessionIndex = args.indexOf("-s");
 		const meta = sessionIndex >= 0 ? readMeta(args[sessionIndex + 1]) : null;
 		const host = opts.host ?? meta?.host ?? LOCAL_HOST;
 		args = [...args];
-		// Legacy (pre-0.10.0) metadata used a host-side id in the default root.
-		if (meta?.remoteId) args[sessionIndex + 1] = meta.remoteId;
-		const dir = opts.registryDir ?? meta?.registryDir ?? (host === LOCAL_HOST ? ROOT : undefined);
-		if (dir) args.unshift("--dir", dir);
+		if (meta) args[sessionIndex + 1] = babysitIdOf(args[sessionIndex + 1], meta);
 		if (host !== LOCAL_HOST) args.unshift("--host", host);
 	}
 	return new Promise((resolve) => {
@@ -280,7 +284,7 @@ function bs(
 			if (value === undefined) delete env[name];
 			else env[name] = value;
 		}
-		env.BABYSIT_DIR = ROOT;
+		setBabysitScope(env);
 		// The subagent marker belongs to this pi only, not to the sessions it starts.
 		delete env[SUBAGENT_ENV];
 		// Own a process group: remote commands run `ssh` as a grandchild that
@@ -353,7 +357,7 @@ function bs(
 // Every session shells out to `babysit`; without it the extension can do
 // nothing. We don't auto-install (that's the user's job) — we fail loudly with
 // install instructions the moment a tool or command is used.
-const MIN_BABYSIT_VERSION = [0, 15, 1] as const;
+const MIN_BABYSIT_VERSION = [0, 16, 0] as const;
 const MIN_BABYSIT_VERSION_TEXT = MIN_BABYSIT_VERSION.join(".");
 const INSTALL_STEPS =
 	`Install babysit ${MIN_BABYSIT_VERSION_TEXT} or newer, then retry:\n` +
@@ -410,10 +414,10 @@ async function requireBabysit(): Promise<void> {
 // session registries: every host through `babysit events`
 // ---------------------------------------------------------------------------
 
-// A session lives in a babysit registry identified by (host, state root).
-// This machine is the host "local" with the state root ROOT; an SSH host uses
-// remoteRegistryDir(ROOT). Status for every host is observed the same way: one
-// long-lived `babysit [--host H] --dir D events` connection per registry. The
+// A session lives in a babysit registry view identified by (host, namespace):
+// the host's default babysit state root filtered to this pi session's
+// namespace. Status for every host is observed the same way: one long-lived
+// `babysit [--host H] events --namespace NS` connection per view. The
 // background poller reads the pushed snapshot; explicit queries add a sync
 // barrier so they reflect the registry after the request. `babysit run -d`
 // returns only after the session is registered, and a launch syncs the
@@ -428,9 +432,36 @@ function closeRegistryChannels(): void {
 	registryChannels.clear();
 }
 
-/** `babysit` arguments that stream one registry. */
-export function registryEventsArgs(host: string, dir: string): string[] {
-	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "--dir", dir, "events"];
+/** `babysit` arguments that stream one namespace of a host's registry. */
+export function registryEventsArgs(host: string, namespace: string): string[] {
+	return [...(host === LOCAL_HOST ? [] : ["--host", host]), "events", "--namespace", namespace];
+}
+
+/**
+ * Environment for every babysit invocation: the default state root (an
+ * inherited $BABYSIT_DIR, e.g. from a pi started by an older pi-babysit, must
+ * not redirect it) and this pi session's namespace, which commands started in
+ * the session inherit.
+ */
+function setBabysitScope(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	delete env.BABYSIT_DIR;
+	env.BABYSIT_NAMESPACE = currentNamespace();
+	return env;
+}
+
+/**
+ * Session id on its host. pi ids are unique only within one pi session, but a
+ * host registry is shared, so sessions get a distinct babysit id. Legacy
+ * (pre-0.10.0) remote metadata stored it as `remoteId`.
+ */
+export function babysitIdOf(id: string, meta: Pick<Meta, "babysitId" | "remoteId">): string {
+	return meta.babysitId ?? meta.remoteId ?? id;
+}
+
+/** A fresh babysit id for pi id `id` (babysit ids allow at most 64 characters). */
+export function newBabysitId(id: string): string {
+	const suffix = Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
+	return `${id.slice(0, 64 - suffix.length - 1)}-${suffix}`;
 }
 
 /** How a host is named in messages. */
@@ -445,27 +476,18 @@ export function remoteVersionHint(host: string, error: string): string {
 		: error;
 }
 
-/**
- * State root on SSH hosts for this pi session; babysit expands `~/` there. It
- * differs from ROOT's location so a pi-babysit GC running on that host never
- * collects it as one of its own abandoned roots.
- */
-export function remoteRegistryDir(root: string): string {
-	return `~/.pi-babysit-remote/${path.basename(root)}`;
+/** Registry view of a tracked session; null for legacy metadata without one. */
+function registryOf(meta: Meta): { host: string; namespace: string } | null {
+	if (!meta.namespace) return null;
+	return { host: meta.host ?? LOCAL_HOST, namespace: meta.namespace };
 }
 
-/** Registry of a tracked session; null for legacy metadata without one. */
-function registryOf(meta: Meta): { host: string; dir: string } | null {
-	if (meta.host && !meta.registryDir) return null;
-	return { host: meta.host ?? LOCAL_HOST, dir: meta.registryDir ?? ROOT };
-}
-
-async function registrySnapshot(host: string, dir: string, fresh = true): Promise<{ sessions: BsSession[]; error?: string }> {
-	const key = JSON.stringify([host, dir]);
+async function registrySnapshot(host: string, namespace: string, fresh = true): Promise<{ sessions: BsSession[]; error?: string }> {
+	const key = JSON.stringify([host, namespace]);
 	let channel = registryChannels.get(key);
 	if (!channel || channel.closed) {
-		const env: NodeJS.ProcessEnv = { ...process.env, BABYSIT_DIR: ROOT };
-		channel = new RegistryChannel(BABYSIT_BIN, registryEventsArgs(host, dir), env);
+		const env = setBabysitScope({ ...process.env });
+		channel = new RegistryChannel(BABYSIT_BIN, registryEventsArgs(host, namespace), env);
 		registryChannels.set(key, channel);
 	}
 	const pushed = fresh ? undefined : channel.snapshot();
@@ -564,9 +586,13 @@ function unreachableTimedOutSession(id: string, host: string, meta: Meta, error:
 	return { id, ...hostField(host), state: "dead", alive: false, exit_code: null, note };
 }
 
-/** Remote metadata written before pi-babysit 0.10.0 used a per-host id mapping. */
-export function legacyRemoteNote(host: string, remoteId: string): string {
-	return `created by pi-babysit before 0.10.0 and no longer tracked; it may still be running. Inspect it with: babysit --host ${shq(host)} status -s ${shq(remoteId)}`;
+/**
+ * Metadata written before babysit namespaces (pi-babysit 0.14.0) names a
+ * per-pi-session babysit state root that is no longer tracked.
+ */
+export function legacySessionNote(id: string, meta: Pick<Meta, "host" | "registryDir" | "remoteId" | "babysitId">): string {
+	const where = meta.registryDir ? ` in the babysit state root ${meta.registryDir}` : "";
+	return `created by an older pi-babysit as babysit session ${babysitIdOf(id, meta)}${where} on ${hostLabel(meta.host ?? LOCAL_HOST)} and no longer tracked; it may still be running`;
 }
 
 const sessionRecency = (session: BsSession): number => {
@@ -592,13 +618,13 @@ async function listSessions(
 		if (registry) return [{ id, meta, ...registry }];
 		// Legacy metadata is resolved once, locally, without contacting the host.
 		if (!isResolvedState(meta.remoteTerminalState)) {
-			const note = legacyRemoteNote(meta.host!, meta.remoteId ?? id);
+			const note = legacySessionNote(id, meta);
 			const current = readMeta(id);
 			if (current) writeMeta(id, { ...current, remoteTerminalState: "dead", remoteExitCode: undefined, remoteTerminalNote: note });
 			meta.remoteTerminalState = "dead";
 			meta.remoteTerminalNote = note;
 		}
-		sessions.push(persistedSession(id, meta.host!, meta)!);
+		sessions.push(persistedSession(id, meta.host ?? LOCAL_HOST, meta)!);
 		return [];
 	});
 	await Promise.all([...new Set(known.map(({ host }) => host))].map(async (host) => {
@@ -615,10 +641,10 @@ async function listSessions(
 			}
 			return;
 		}
-		const dirs = [...new Set(tracked.map(({ dir }) => dir))];
-		const registries = new Map(await Promise.all(dirs.map(async (dir) => [dir, await registrySnapshot(host, dir, !options.poll)] as const)));
-		for (const { id, meta, dir } of tracked) {
-			const registry = registries.get(dir)!;
+		const namespaces = [...new Set(tracked.map(({ namespace }) => namespace))];
+		const registries = new Map(await Promise.all(namespaces.map(async (namespace) => [namespace, await registrySnapshot(host, namespace, !options.poll)] as const)));
+		for (const { id, meta, namespace } of tracked) {
+			const registry = registries.get(namespace)!;
 			if (registry.error) {
 				// Transport failure: status is unknown, never a fabricated exit. A
 				// terminal state persisted earlier stays final, though.
@@ -629,7 +655,7 @@ async function listSessions(
 				);
 				continue;
 			}
-			const found = registry.sessions.find((session) => session.id === (meta.remoteId ?? id));
+			const found = registry.sessions.find((session) => session.id === babysitIdOf(id, meta));
 			if (found) {
 				sessions.push({ ...found, id, ...hostField(host) });
 				const terminalState = isConfirmedTerminalState(found.state) ? found.state : undefined;
@@ -766,12 +792,12 @@ async function terminateRunningSessions(): Promise<void> {
 	let listed: Awaited<ReturnType<typeof listSessions>>;
 	try {
 		listed = await listSessions();
-		// Commands launched here inherit BABYSIT_DIR=ROOT, so work they start with
-		// `babysit run -d` lands in this Pi session's local registry without pi
-		// metadata. Terminate it too. SSH hosts get no inherited root, and
+		// Commands launched here inherit BABYSIT_NAMESPACE, so work they start
+		// with `babysit run -d` lands in this Pi session's local namespace without
+		// pi metadata. Terminate it too. SSH hosts get no inherited namespace, and
 		// sessions this extension did not start are never touched there.
-		const tracked = new Set(listed.sessions.map((session) => session.id));
-		const local = await registrySnapshot(LOCAL_HOST, ROOT);
+		const tracked = new Set(trackedMetadata().map(({ id, meta }) => babysitIdOf(id, meta)));
+		const local = await registrySnapshot(LOCAL_HOST, currentNamespace());
 		if (local.error) console.error(`Babysit shutdown cleanup unknown on ${hostLabel(LOCAL_HOST)}: ${local.error}`);
 		for (const session of local.sessions) {
 			if (session.state !== "running" || tracked.has(session.id)) continue;
@@ -826,7 +852,11 @@ interface Meta {
 	host?: string;
 	/** Legacy (pre-0.10.0) host-side id. */
 	remoteId?: string;
-	/** babysit state root of the registry; absent means ROOT (this machine). */
+	/** babysit namespace of the session; absent only in legacy metadata. */
+	namespace?: string;
+	/** Session id in the host's babysit registry (see babysitIdOf). */
+	babysitId?: string;
+	/** Legacy (before namespaces): per-pi-session babysit state root. */
 	registryDir?: string;
 	// The `remote*` names predate local sessions using them; they apply to every
 	// host and keep the stored format (and gc.mjs) compatible.
@@ -2282,24 +2312,24 @@ function clearTaskProgress(): void {
 	taskProgressCache.clear();
 }
 
-/** `--host`/`--dir` arguments naming a tracked session's registry. */
+/** `--host` arguments naming a tracked session's host. */
 function sessionRegistryArgs(meta: Meta | null): string[] {
 	const host = meta?.host ?? LOCAL_HOST;
-	const dir = meta?.registryDir ?? (host === LOCAL_HOST ? ROOT : undefined);
-	return [...(host === LOCAL_HOST ? [] : ["--host", host]), ...(dir ? ["--dir", dir] : [])];
+	return host === LOCAL_HOST ? [] : ["--host", host];
 }
 
 /**
  * Stream the subagent's log from the cache offset with one resident
- * `babysit [--host H] --dir D log --raw --follow --since N` (the same command
+ * `babysit [--host H] log -s ID --raw --follow --since N` (the same command
  * on every host). babysit ends the stream after the session finishes and its
  * final output is drained.
  */
 function startProgressFollower(id: string, cached: TaskProgressCache): void {
 	const meta = readMeta(id);
-	const args = [...sessionRegistryArgs(meta), "log", "-s", id, "--raw", "--follow", "--since", String(cached.offset)];
+	const bsId = meta ? babysitIdOf(id, meta) : id;
+	const args = [...sessionRegistryArgs(meta), "log", "-s", bsId, "--raw", "--follow", "--since", String(cached.offset)];
 	const child = spawn(BABYSIT_BIN, args, {
-		env: { ...process.env, BABYSIT_DIR: ROOT },
+		env: setBabysitScope({ ...process.env }),
 		detached: true,
 		stdio: ["ignore", "pipe", "ignore"],
 	});
@@ -2523,19 +2553,21 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
 	const reservedId = await reserveUniqueSessionId(opts.name);
-	const registryDir = remote ? remoteRegistryDir(ROOT) : ROOT;
-	bsArgs.push("--id", reservedId);
+	const namespace = currentNamespace();
+	const babysitId = newBabysitId(reservedId);
+	bsArgs.push("--id", babysitId, "--namespace", namespace);
 	if (opts.cwd !== undefined) bsArgs.push("--cwd", opts.cwd);
 	pushEnvArgs(bsArgs, opts.env, remote);
 	// The shell is a fact of the host: Pi's $SHELL here, POSIX sh elsewhere.
 	bsArgs.push("--", remote ? "sh" : SHELL, "-c", opts.command);
 	try {
-		const launched = await launchRegisteredSession(host, registryDir, reservedId, bsArgs);
+		const launched = await launchRegisteredSession(host, namespace, babysitId, bsArgs);
 		if ("error" in launched) return launched;
 		const meta: Meta = {
 			kind: "process",
 			...(remote ? { host } : {}),
-			registryDir,
+			namespace,
+			babysitId,
 			name: opts.name ?? reservedId,
 			description: opts.description,
 			command: opts.command,
@@ -2545,7 +2577,7 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 			timeoutMs: parseDurMs(opts.timeout) ?? undefined,
 		};
 		if (!writeMeta(reservedId, meta)) {
-			const killed = await bs(["kill", "-s", reservedId, "--json"], { host, registryDir });
+			const killed = await bs(["kill", "-s", babysitId, "--json"], { host });
 			return { error: `Cannot persist the identity of the worker started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
 		}
 		return { id: reservedId };
@@ -2571,17 +2603,17 @@ function pushEnvArgs(bsArgs: string[], env: Record<string, string | undefined> |
  */
 async function launchRegisteredSession(
 	host: string,
-	registryDir: string,
+	namespace: string,
 	id: string,
 	bsArgs: string[],
 ): Promise<{ ok: true } | { error: string }> {
-	const r = await bs(bsArgs, { host, registryDir });
+	const r = await bs(bsArgs, { host });
 	// Exit 255 is an SSH transport failure: the reply was lost, but the worker
 	// may have registered. The registry decides.
-	const recovered = r.code === 255 && (await registrySnapshot(host, registryDir)).sessions.some((session) => session.id === id);
+	const recovered = r.code === 255 && (await registrySnapshot(host, namespace)).sessions.some((session) => session.id === id);
 	const launchError = recovered ? undefined :
 		r.code !== 0
-			? remoteVersionHint(host, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and ${registryDir} is writable`)
+			? remoteVersionHint(host, (r.stderr || r.stdout).trim() || `babysit run failed (exit ${r.code}, no output) — check that \`${BABYSIT_BIN}\` works and its state root is writable`)
 			: (() => {
 					try {
 						return JSON.parse(r.stdout).id === id ? undefined : `unexpected launch response: ${r.stdout.trim()}`;
@@ -2592,17 +2624,17 @@ async function launchRegisteredSession(
 	if (launchError) {
 		return {
 			error: `Launch on ${hostLabel(host)} failed and is not tracked: ${launchError}` +
-				(r.code === 255 ? `\nIf the host may still have started it, inspect it there: ${commandFor(host, registryDir, "status", id)}` : ""),
+				(r.code === 255 ? `\nIf the host may still have started it, inspect it there: ${commandFor(host, "status", id)}` : ""),
 		};
 	}
 	// Make every later snapshot include the new worker before it is tracked.
-	if (!recovered) await registrySnapshot(host, registryDir);
+	if (!recovered) await registrySnapshot(host, namespace);
 	return { ok: true };
 }
 
-/** Shell command for a human to run `babysit <command> -s ID` against a registry. */
-function commandFor(host: string, registryDir: string, command: string, id: string): string {
-	return `${shq(BABYSIT_BIN)}${host === LOCAL_HOST ? "" : ` --host ${shq(host)}`} --dir ${shq(registryDir)} ${command} -s ${shq(id)}`;
+/** Shell command for a human to run `babysit <command> -s ID` on a host (ID is the babysit id). */
+function commandFor(host: string, command: string, id: string): string {
+	return `${shq(BABYSIT_BIN)}${host === LOCAL_HOST ? "" : ` --host ${shq(host)}`} ${command} -s ${shq(id)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2651,7 +2683,7 @@ async function spawnSubagent(
 	validateProcessHost(opts.host);
 	const host = opts.host && opts.host !== LOCAL_HOST ? opts.host : LOCAL_HOST;
 	const remote = host !== LOCAL_HOST;
-	const registryDir = remote ? remoteRegistryDir(ROOT) : ROOT;
+	const namespace = currentNamespace();
 	// Long-lived RPC worker: the task is NOT passed as argv — it is injected
 	// below as an RPC `prompt` command, whose response we validate so spawn
 	// failures (bad model, missing API key) are loud instead of a silent exit=1.
@@ -2689,7 +2721,8 @@ async function spawnSubagent(
 		bsArgs.push("--idle-timeout", opts.idleTimeout);
 	}
 	const id = await reserveUniqueSessionId(opts.name);
-	bsArgs.push("--id", id);
+	const babysitId = newBabysitId(id);
+	bsArgs.push("--id", babysitId, "--namespace", namespace);
 	// babysit starts the absolute timeout when it launches the worker, so measure
 	// the deadline from just before launch; it errs early, never late.
 	const timeoutMs = parseDurMs(opts.timeout) ?? undefined;
@@ -2708,7 +2741,7 @@ async function spawnSubagent(
 
 	let launched: Awaited<ReturnType<typeof launchRegisteredSession>>;
 	try {
-		launched = await launchRegisteredSession(host, registryDir, id, bsArgs);
+		launched = await launchRegisteredSession(host, namespace, babysitId, bsArgs);
 	} finally {
 		reservedSessionIds.delete(id);
 	}
@@ -2721,7 +2754,8 @@ async function spawnSubagent(
 	const identity: Meta = {
 		kind: "subagent",
 		...(remote ? { host } : {}),
-		registryDir,
+		namespace,
+		babysitId,
 		name: opts.name ?? id,
 		description: opts.description,
 		task: opts.task,
@@ -2735,7 +2769,7 @@ async function spawnSubagent(
 		deadlineAt,
 	};
 	if (!writeMeta(id, identity)) {
-		const killed = await bs(["kill", "-s", id, "--json"], { host, registryDir });
+		const killed = await bs(["kill", "-s", babysitId, "--json"], { host });
 		return { error: `Cannot persist the identity of the subagent started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
 	}
 
@@ -2983,8 +3017,7 @@ export function createWidgetComponent(
 // hint alongside an inline snapshot instead of spawning a tmux window itself.
 function sessionCliCommand(id: string, command: "log" | "attach"): string {
 	const meta = readMeta(id);
-	if (meta?.host && !meta.registryDir) return `${shq(BABYSIT_BIN)} --host ${shq(meta.host)} ${command} -s ${shq(meta.remoteId ?? id)}`;
-	return commandFor(meta?.host ?? LOCAL_HOST, meta?.registryDir ?? ROOT, command, id);
+	return commandFor(meta?.host ?? LOCAL_HOST, command, meta ? babysitIdOf(id, meta) : id);
 }
 
 /**
@@ -3975,7 +4008,7 @@ export default function (pi: ExtensionAPI) {
 			const summary = ok
 				? `Process "${session.id}" completed successfully${timing}.`
 				: session.state === "dead" || session.exit_code == null
-					? `Process "${session.id}" was terminated${timing}${session.host && session.state === "dead" && session.note ? `: ${session.note}` : ""}.`
+					? `Process "${session.id}" was terminated${timing}${session.state === "dead" && session.note ? `: ${session.note}` : ""}.`
 					: `Process "${session.id}" exited with code ${session.exit_code}${timing}.`;
 			prepared.push({
 				id: session.id,
@@ -4228,8 +4261,8 @@ export default function (pi: ExtensionAPI) {
 		);
 		if (supervisedTools.length !== activeTools.length) pi.setActiveTools(supervisedTools);
 
-		// Session-local registry: scope the babysit root to this pi session so
-		// other sessions' processes/subagents are invisible here. Resuming a
+		// Session-local metadata root and babysit namespace, so other sessions'
+		// processes/subagents are invisible here. Resuming a
 		// session keeps the same id, so its sessions come back with it.
 		releaseRootLease(rootLeasePath);
 		try {
@@ -4268,6 +4301,7 @@ export default function (pi: ExtensionAPI) {
 			void runGcWorker({
 				rootBase: ROOT_BASE,
 				currentRoot: ROOT,
+				babysitBin: BABYSIT_BIN,
 				olderThanMs: retentionDays * 86_400_000,
 				dryRun: false,
 			})
@@ -5391,6 +5425,9 @@ export default function (pi: ExtensionAPI) {
 				writeMeta(params.id, {
 					kind: "subagent",
 					host: meta?.host,
+					namespace: meta?.namespace,
+					babysitId: meta?.babysitId,
+					remoteId: meta?.remoteId,
 					registryDir: meta?.registryDir,
 					timeoutMs: meta?.timeoutMs,
 					deadlineAt,
@@ -5774,6 +5811,7 @@ export default function (pi: ExtensionAPI) {
 				const options = {
 					rootBase: ROOT_BASE,
 					currentRoot: ROOT,
+					babysitBin: BABYSIT_BIN,
 					olderThanMs: days * 86_400_000,
 				};
 				const preview = await runGcWorker({ ...options, dryRun: true });

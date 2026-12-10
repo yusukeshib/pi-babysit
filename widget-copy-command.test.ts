@@ -14,9 +14,9 @@ test("widget icons copy log commands without executing logs or touching the edit
 	const agentId = "local-agent";
 	const remoteId = "remote-process";
 	for (const [id, meta] of [
-		[localId, { kind: "process", description: "Build locally" }],
-		[agentId, { kind: "subagent", task: "Legacy agent task" }],
-		[remoteId, { kind: "process", description: "Remote build", host: "user@server", registryDir: "~/rd/it's" }],
+		[localId, { kind: "process", description: "Build locally", namespace: "pi/session-root" }],
+		[agentId, { kind: "subagent", task: "Legacy agent task", namespace: "pi/session-root" }],
+		[remoteId, { kind: "process", description: "Remote build", host: "user@server", namespace: "pi/session-root", babysitId: "remote-it's" }],
 	] as const) writeFileSync(path.join(root, "meta", `${id}.json`), JSON.stringify(meta));
 	// The subagent's raw RPC log exists on disk; status comes from the fake registry.
 	for (const id of [localId, agentId]) {
@@ -34,9 +34,9 @@ const state=JSON.parse(fs.readFileSync(file,'utf8'));
 const args=process.argv.slice(2);
 state.calls.push({args,root:process.env.BABYSIT_DIR});
 fs.writeFileSync(file,JSON.stringify(state));
-if(args[0]==='--version') console.log('babysit 0.15.1');
+if(args[0]==='--version') console.log('babysit 0.16.0');
 else if(args.includes('run')) {const id=args[args.indexOf('--id')+1]; state.launched=[...(state.launched??[]),id]; fs.writeFileSync(file,JSON.stringify(state)); console.log(JSON.stringify({id}));}
-else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:${JSON.stringify(remoteId)},state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>{if(!args.includes('--host')) for(const id of JSON.parse(fs.readFileSync(file,'utf8')).launched??[]) emit({type:'changed',session:{id,state:'running'}}); emit({type:'synced',sync:JSON.parse(line).sync});}); await new Promise(r=>rl.on('close',r));}
+else if(args.includes('events')) {const emit=v=>console.log(JSON.stringify(v)); emit({type:'hello',protocol:1}); emit({type:'snapshot',sessions:args.includes('--host')?[{id:"remote-it's",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]}); const rl=(await import('node:readline')).createInterface({input:process.stdin}); rl.on('line',line=>{if(!args.includes('--host')) for(const id of JSON.parse(fs.readFileSync(file,'utf8')).launched??[]) emit({type:'changed',session:{id,state:'running'}}); emit({type:'synced',sync:JSON.parse(line).sync});}); await new Promise(r=>rl.on('close',r));}
 else if(args.includes('list')) console.log(JSON.stringify(args.includes('--host')?[{id:"worker'quoted",state:'running'}]:[{id:${JSON.stringify(localId)},state:'running'},{id:${JSON.stringify(agentId)},state:'running'}]));
 else if(args.includes('log')&&args.includes('--json')) console.log(JSON.stringify({text:'',offset:0,done:false}));
 else if(args.includes('log')&&args.includes('--follow')) {}
@@ -74,10 +74,11 @@ const click=async id=>{
  widget.handleMouse({...event,type:'release'}); widget.handleMouse({...event,type:'click'});
  await new Promise(resolve=>setImmediate(resolve));
 };
-for(const [id,expectedArgs,local] of [
- [${JSON.stringify(localId)},['--dir',${JSON.stringify(root)},'log','-s',${JSON.stringify(localId)}],false],
- [${JSON.stringify(agentId)},['--dir',${JSON.stringify(root)},'log','-s',${JSON.stringify(agentId)},'--raw','--follow'],true],
- [${JSON.stringify(remoteId)},['--host','user@server','--dir',"~/rd/it's",'log','-s',${JSON.stringify(remoteId)}],false],
+for(const [id,expectedArgs] of [
+ [${JSON.stringify(localId)},['log','-s',${JSON.stringify(localId)}]],
+ [${JSON.stringify(agentId)},['log','-s',${JSON.stringify(agentId)},'--raw','--follow']],
+ // The copied command names the session's babysit id on its host.
+ [${JSON.stringify(remoteId)},['--host','user@server','log','-s',"remote-it's"]],
 ]) {
  const previousLogCalls=logCalls().length, previousCopies=clipboard.length;
  await click(id);
@@ -96,7 +97,6 @@ for(const [id,expectedArgs,local] of [
  const result=spawnSync('sh',['-c',command],{encoding:'utf8'});
  assert.equal(result.status,0,result.stderr); assert.equal(result.stdout.trim(),'selected log');
  const call=read().calls.at(-1); assert.deepEqual(call.args,expectedArgs);
- if(local) assert.equal(call.root,process.env.PI_BABYSIT_DIR);
 }
 assert.equal(editorEdits,0); assert(renderRequests>=6);
 await click(${JSON.stringify(localId)}); const originalWidget=widget; await refresh(); assert.equal(widget,originalWidget,'poll refresh must preserve feedback state'); assert(widget.render(200).find(line=>line.includes(${JSON.stringify(localId)})).endsWith('✓'));

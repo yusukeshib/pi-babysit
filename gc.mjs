@@ -7,12 +7,72 @@
 // (`node gc.mjs '<json options>'`) so the Pi event loop never blocks on it.
 // All coordination is cross-process (lease files + lock file + revalidation),
 // so running in a child preserves the safety argument unchanged.
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** @typedef {{ candidates: string[]; deleted: string[]; bytes: number; skippedLive: string[] }} BabysitGcResult */
-/** @typedef {{ rootBase: string; currentRoot: string; olderThanMs: number; dryRun?: boolean; now?: number }} BabysitGcOptions */
+/** @typedef {{ rootBase: string; currentRoot: string; olderThanMs: number; dryRun?: boolean; now?: number; babysitBin?: string }} BabysitGcOptions */
+
+/**
+ * babysit namespace of the pi session whose metadata lives in `root` (see
+ * index.ts). Pi session ids are UUIDs; other root names ($PI_BABYSIT_DIR) are
+ * mapped onto babysit's namespace alphabet and length limit.
+ * @param {string} root
+ */
+export function namespaceForRoot(root) {
+	return `pi/${path.basename(root).replace(/[^A-Za-z0-9_.:-]/g, "-")}`.slice(0, 128);
+}
+
+/**
+ * Namespaces with a live babysit session in this machine's default registry,
+ * or null when babysit cannot be queried (then nothing namespaced is safe).
+ * @param {string} babysitBin
+ * @returns {Set<string> | null}
+ */
+function liveNamespaces(babysitBin) {
+	const env = { ...process.env };
+	delete env.BABYSIT_DIR;
+	delete env.BABYSIT_NAMESPACE;
+	try {
+		const out = execFileSync(babysitBin, ["list", "--json", "--namespace-prefix", "pi/"], {
+			env,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 30_000,
+			maxBuffer: 64 * 1024 * 1024,
+		});
+		const live = new Set();
+		for (const session of JSON.parse(out)) {
+			if (session.alive && typeof session.namespace === "string") live.add(session.namespace);
+		}
+		return live;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Delete the finished babysit sessions of a collected root's namespace.
+ * Best-effort: a leftover session is harmless and `babysit prune` removes it.
+ * @param {string} babysitBin
+ * @param {string} namespace
+ */
+function pruneNamespace(babysitBin, namespace) {
+	const env = { ...process.env };
+	delete env.BABYSIT_DIR;
+	delete env.BABYSIT_NAMESPACE;
+	try {
+		execFileSync(babysitBin, ["prune", "--namespace", namespace, "--json"], {
+			env,
+			stdio: "ignore",
+			timeout: 30_000,
+		});
+	} catch {
+		/* best-effort */
+	}
+}
 
 export const GC_LOCK_FILE = ".pi-babysit-gc.lock";
 export const GC_STAMP_FILE = ".pi-babysit-gc.last";
@@ -74,8 +134,13 @@ function scanTreeStats(root, rootMtimeMs) {
 	return { bytes, newestMtimeMs };
 }
 
-/** @param {string} root */
-function gcRootIsSafe(root) {
+/**
+ * @param {string} root
+ * @param {Set<string> | null | undefined} live namespaces with live sessions; null = unknown
+ */
+function gcRootIsSafe(root, live) {
+	// Sessions of this root's namespace live in the default babysit registry.
+	if (live === null || live?.has(namespaceForRoot(root))) return false;
 	let rootEntries;
 	try {
 		rootEntries = fs.readdirSync(root, { withFileTypes: true });
@@ -163,12 +228,15 @@ export function gcBabysitRoots(options) {
 	} catch {
 		return result;
 	}
+	// Queried once: a namespace only gains sessions while its pi session runs,
+	// and a running pi session holds a lease that is rechecked under the lock.
+	const live = options.babysitBin ? liveNamespaces(options.babysitBin) : undefined;
 
 	for (const entry of roots) {
 		if (!entry.isDirectory() || entry.name.startsWith(".pi-babysit-gc-")) continue;
 		const root = path.join(options.rootBase, entry.name);
 		if (path.resolve(root) === current) continue;
-		if (!gcRootIsSafe(root)) {
+		if (!gcRootIsSafe(root, live)) {
 			result.skippedLive.push(entry.name);
 			continue;
 		}
@@ -188,7 +256,7 @@ export function gcBabysitRoots(options) {
 			// Compatible Pi processes acquire an active lease around this same lock.
 			// Revalidate after locking, then atomically rename the root so a resume
 			// racing deletion creates a fresh namespace instead of writing into rmSync.
-			if (!gcRootIsSafe(root)) {
+			if (!gcRootIsSafe(root, live)) {
 				result.skippedLive.push(entry.name);
 				continue;
 			}
@@ -199,6 +267,7 @@ export function gcBabysitRoots(options) {
 			lockFd = undefined;
 			fs.renameSync(root, tombstone);
 			fs.rmSync(tombstone, { recursive: true, force: true });
+			if (options.babysitBin) pruneNamespace(options.babysitBin, namespaceForRoot(root));
 			result.deleted.push(entry.name);
 			result.bytes += refreshedStats.bytes;
 		} catch {
