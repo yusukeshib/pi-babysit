@@ -106,6 +106,12 @@ falling back to their command, task, or other arguments. Callers must supply a
 description for every new call; blank or missing values are rejected before
 execution.
 
+The `babysit_run` description also becomes the babysit session title, shown by
+`babysit list` and nursery instead of the opaque id. It is set best effort with
+`babysit title` right after a confirmed launch, on every host. An older babysit
+without the `title` command simply gets no title; the launch is unaffected and
+that host is not asked again until Pi restarts.
+
 ## One model for every host
 
 Every session lives in the default babysit registry of its host (this machine
