@@ -2601,9 +2601,31 @@ async function spawnProcess(opts: ProcOpts): Promise<{ id: string } | { error: s
 			const killed = await bs(["kill", "-s", babysitId, "--json"], { host });
 			return { error: `Cannot persist the identity of the worker started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
 		}
+		void setSessionTitle(host, babysitId, opts.description);
 		return { id: reservedId };
 	} finally {
 		reservedSessionIds.delete(reservedId);
+	}
+}
+
+/** Hosts whose babysit has no `title` command (older than the titles release). */
+const titleUnsupportedHosts = new Set<string>();
+
+/**
+ * Best effort: show the tool description as the babysit session title (in
+ * `babysit list` and nursery). Never rejects and never reports anything; the
+ * launch result does not depend on it. An older babysit answers
+ * "unrecognized subcommand", which is remembered per host so later launches
+ * there skip the call.
+ */
+export async function setSessionTitle(host: string, babysitId: string, description: string): Promise<void> {
+	const title = description.trim();
+	if (!title || titleUnsupportedHosts.has(host)) return;
+	try {
+		const r = await bs(["title", "-s", babysitId, "--", title], { host });
+		if (r.code !== 0 && /unrecognized subcommand/.test(r.stderr)) titleUnsupportedHosts.add(host);
+	} catch {
+		// Titles are cosmetic.
 	}
 }
 
@@ -2793,6 +2815,7 @@ async function spawnSubagent(
 		const killed = await bs(["kill", "-s", babysitId, "--json"], { host });
 		return { error: `Cannot persist the identity of the subagent started on ${hostLabel(host)}; ${killed.code === 0 ? "it was killed" : `killing it failed: ${(killed.stderr || killed.stdout).trim()}`}.` };
 	}
+	void setSessionTitle(host, babysitId, opts.description);
 
 	// Wait until pi answers an RPC command, then inject the task. Pi emits no
 	// event of its own before its first command, so readiness is a response. The
